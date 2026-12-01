@@ -204,6 +204,82 @@ message ping_data {
   crypto_handshake_data crypto_handshake = 2;
 }
 
+// A request selects one delivery mode for both directions of the AUDP connection.
+// A successful response echoes flags exactly. An unsupported mode fails registration.
+// Each peer advertises its own receive limits.
+// The presence of this message is required on an AUDP registration.
+message audp_transport_parameters {
+  uint32 flags = 1;                 // bit 0: reliable, bit 1: allow out-of-order; other bits must be zero.
+  uint32 max_udp = 2;               // complete UDP payload, in bytes (1200..8972)
+  uint32 max_block = 3;             // maximum encoded application message, in bytes
+  uint32 rx_bytes = 4;              // application reassembly credit, in encoded bytes
+  uint32 rx_mids = 5;               // application reassembly credit, in message IDs (1..65535)
+  uint32 idle_s = 6;                // proposed idle timeout, in seconds
+}
+
+// Clear routing information on an AUDP long header. Authenticate the received
+// header bytes before using them to change connection state.
+message audp_long_header {
+  bytes destination_cid = 1;        // Exactly 16 bytes; all zero only on the client's first flight.
+  bytes source_cid = 2;             // Exactly 16 bytes; the all-zero CID is invalid.
+  bytes attempt_nonce = 3;          // Fresh 16-byte client value per attempt.
+  optional fixed32 packet_number = 4;  // Required. First flights use 0; subsequent long packets start at 1. Never wraps.
+}
+
+message audp_fragment {
+  uint32 mid = 1;                   // High bit marks control; separate low 31-bit counters start at 1 and never wrap.
+  uint32 total = 2;                 // Size of the complete encoded message.
+  uint32 offset = 3;
+  bytes payload = 4;
+}
+
+message audp_ack {
+  uint32 base_pn = 1;
+  fixed64 received = 2;             // Bit i acknowledges an actual base_pn - i.
+  uint32 data_retired = 3;          // Retired application MID prefix; zero in long-header ACKs.
+  uint32 recovered_sid = 4;         // Logical recovery only; zero in long-header ACKs.
+  uint32 ack_delay_ms = 5;
+}
+
+// Only meaningful inside node_register_req/rsp on an AUDP transport.
+message audp_registration {
+  bytes cookie = 1;                 // Exactly 16 bytes when issued or echoed.
+  uint64 unix_seconds = 2;          // Nonzero only on the client's first flight.
+  audp_fragment fragment = 3;       // Present only on a fragment wrapper; mutually exclusive with register_data.audp.
+  audp_ack ack = 4;                 // Optional feedback for the reverse long-header direction on the same CID pair.
+}
+
+message audp_symbol {
+  repeated audp_fragment fragments = 1;  // One to 32 records per DATA.
+}
+
+message audp_data {
+  optional fixed32 sid = 1;         // Always present. Zero excludes the symbol from XOR.
+  bytes symbol = 2;                 // Exact serialization of audp_symbol, retained for XOR.
+  audp_ack ack = 3;                 // Optional piggyback.
+}
+
+message audp_fec {
+  fixed32 first_sid = 1;
+  uint32 count = 2;                 // Number of distinct source symbols, 1..256 inclusive.
+  uint32 length_xor = 3;            // XOR of the original serialized symbol lengths.
+  bytes parity = 4;                 // Zero-extended XOR up to the longest symbol.
+}
+
+message audp_probe {
+  uint32 udp_size = 1;              // Size of the complete UDP payload at the AUDP protocol boundary.
+  bytes padding = 2;
+}
+
+message audp_packet {
+  oneof record {
+    audp_data data = 1;
+    audp_ack ack_only = 2;
+    audp_fec fec = 3;
+    audp_probe probe = 4;
+  }
+}
+
 message register_data {
   uint64 bus_id = 1;
   int32 pid = 2;
@@ -218,6 +294,8 @@ message register_data {
   string scope = 12;
   string namespace_name = 13;
   map<string, string> labels = 14;
+  audp_transport_parameters audp = 15;
+  audp_registration audp_handshake = 16;
 }
 
 message handshake_confirm_data {
@@ -253,6 +331,7 @@ message message_head {
 
   // body size without padding
   uint64 body_size = 9;
+  audp_long_header audp = 10;       // Only on an outer AUDP long header.
 }
 
 message message_body {
@@ -266,5 +345,6 @@ message message_body {
     ping_data node_ping_req = 7;
     ping_data node_pong_rsp = 8;
     handshake_confirm_data handshake_confirm = 9;
+    audp_packet audp_packet_data = 10;  // Consumed by the transport before node dispatch.
   }
 }

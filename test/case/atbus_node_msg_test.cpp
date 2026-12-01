@@ -1534,6 +1534,38 @@ CASE_TEST(atbus_node_msg, msg_handler_get_body_name) {
                  std::string(atbus::message_handler::get_body_name(atbus::protocol::message_body::kDataTransformReq)));
 }
 
+CASE_TEST(atbus_node_msg, reject_audp_transport_messages_in_node_dispatch) {
+  auto n = atbus::node::create();
+  CASE_EXPECT_TRUE(n);
+  if (!n) {
+    return;
+  }
+
+  ::ATBUS_MACRO_PROTOBUF_NAMESPACE_ID::ArenaOptions options;
+  auto expect_transport_only = [&](atbus::message &msg) {
+    msg.mutable_head().set_version(n->get_protocol_version());
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_ATNODE_INVALID_MSG,
+                   atbus::message_handler::dispatch_message(*n, nullptr, std::move(msg), 0, EN_ATBUS_ERR_SUCCESS));
+  };
+
+  atbus::message packet{options};
+  packet.mutable_body().mutable_audp_packet_data()->mutable_ack_only()->set_received(1);
+  expect_transport_only(packet);
+
+  atbus::message request{options};
+  request.mutable_body().mutable_node_register_req()->mutable_audp_handshake()->set_unix_seconds(1800000000);
+  expect_transport_only(request);
+
+  atbus::message response{options};
+  response.mutable_body().mutable_node_register_rsp()->mutable_audp_handshake()->set_cookie(std::string(16, 'c'));
+  expect_transport_only(response);
+
+  atbus::message outer_header{options};
+  outer_header.mutable_head().mutable_audp()->set_packet_number(0);
+  outer_header.mutable_body().mutable_node_ping_req();
+  expect_transport_only(outer_header);
+}
+
 // ============ Crypto Configuration Tests ============
 #ifdef ATFW_UTIL_MACRO_CRYPTO_CIPHER_ENABLED
 #  include <algorithm/crypto_cipher.h>

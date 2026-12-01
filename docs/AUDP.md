@@ -1,18 +1,93 @@
 # AUDP v1 连接层设计
 
-AUDP 通过 `audp://host:port` 传输完整的 libatbus 消息。默认可靠、有序，FEC 比例为 1/8。实现只使用项目已有的 libuv、atframe_utils 和 protobuf。新增代码集中在私有 UDP 通道。握手直接使用 ATCP 的节点注册请求、响应和确认。一个 UDP socket 可同时承载多条连接。建连后只有 DATA、ACK、FEC、PROBE 四种包。
+AUDP 是 `channel_io_stream` 模块中拟通过 `audp://host:port` 传输 libatbus 消息的连接层，默认可靠、有序，发送端默认开启小包合并，发送冗余系数默认为 0.125（每 8 个首发业务 DATA 生成一个 XOR 修复包）。模块复用现有 libuv、atframe_utils 和 protobuf，通过专用接口管理 UDP socket 和其上的多条逻辑连接。cookie 和注册参数直接放进现有注册请求/响应。建连后的 DATA、ACK、FEC 和 PROBE 均使用 `message_body.audp_packet_data`，由 UDP 通道消费。本文定义待实现的接口和 v1 线格式。
 
 ## 复用边界
 
-发送路径为 `message_handler::send_message → connection_context::pack_message → AUDP 分片 → 逐包 AEAD → uv_udp_send`。接收路径为 `UDP → 逐包验真 → 重组 → connection::unpack → node::on_receive_message`。重传引用已编码块的字节范围。小消息一次编码、一次加密，大消息只压缩一次。
+**完整逻辑消息复用 `vint(head_size) | message_head | encoded_body`。长头使用同一消息帧的 protobuf 头、正文和长度编码；短头只保留路由和解密必需的 21 B，其加密明文就是一个序列化的 `message_body`。** 每个数据报独立认证，一条消息可分片，多条小消息可合包。所有结构化字段以 [libatbus_protocol.proto](../include/libatbus_protocol.proto) 为准。
 
-共用块仍是 `vint(head_size) | message_head | encoded_body | 算法填充`。长度取 `static_buffer_block::used()`。TCP 的 4 B MurmurHash 和块长 vint 是 `io_stream_send()` 在此后加入的流分帧，留在 ATCP 入口。AUDP 复用注册过程的 ECDH、压缩协商和消息编解码，协商所得的加密能力供包层使用。包级加解密直接使用同一套 `crypto::cipher` 原语。ATCP 的线格式、算法选择和老端互通路径均不需要变动。[消息发送](../src/atbus_message_handler.cpp) · [块编解码](../src/atbus_connection_context.cpp) · [TCP 分帧](../src/channel_io_stream.cpp) · [连接接收](../src/atbus_connection.cpp)
+| 边界 | 发送 | 接收 |
+| --- | --- | --- |
+| 一条 libatbus 消息 | `message_handler::pack_message` 委托 `connection_context` 序列化 head/body，并按协商策略压缩正文一次。缓存 `static_buffer_block::used()` 个字节供切片、重传 | 完整块才交给 `connection::unpack` / `message_handler::unpack_message` 做解压、解析和分发。大小上限同时约束编码块与解压输出 |
+| 一次 UDP 发送 | 长头复用 `message_head.audp` 和现有帧序列化；短头直接序列化 `message_body.audp_packet_data`。用收到时可原样定位的外头作 AAD | 先核对路径、尺寸、截断和认证，再用生成的 PB 解析器和当前阶段的允许列表验证正文，最后一次性更新状态 |
 
-## 一个 UDP 通道，多条连接
+当前 TCP/pipe 用 `head.crypto.aad` 的内容作为 AEAD 的附加数据，且算法协商允许非 AEAD，注册、ping/pong 和 confirm 也会跳过消息层加密。直接对 UDP 调用现有两函数不能认证传输头或残片。
 
-一个 `audp_channel` 拥有一个绑定好的 `uv_udp_t` 和一张 `local_cid → connection` 表，收包、拨号都复用这个 socket。同一对本地和远端 IP、端口也可以同时建立多条连接。每条连接的客户端、服务端分别选择一个在本通道内唯一的非零 128 位 CID，以下简称 C、S。发包填写对端分配的 **目的 CID（DCID）**。查表范围是当前通道，源地址用于核对路径。v1 固定路径，地址变化时重新注册。
+实现时保留现有消息入口和 TCP/pipe 编码策略，由 AUDP 的消息上下文显式关闭内层 cipher，注册阶段同时关闭压缩。接收端在通用解包前检查内层未声明加密、压缩符合阶段及协商，通用解包后按实际 body oneof 和连接阶段分发。当前 `head.body_size` 是压缩前的 protobuf 正文长度，`compression.original_size` 在这条路径上记录压缩后的字节数。两者均不能用作分片 total。total 取完整编码块的 used 长度。
 
-CID 在线上固定为 16 字节，原样收发和比较。默认用已有密码学随机源生成，也可使用 UUID 或其他算法生成的非零 16 字节值。全零保留给 INIT 的 DCID。通道表可用 `std::array<uint8_t, 16>` 作键，哈希覆盖全部字节，命中后按完整键判等。接收端无需识别生成算法。
+将 `connection_context` 中的帧头读写、PB 正文序列化、AEAD 调用分别抽成可复用的内部步骤。长头走现有 `pack_message_origin` 的帧形状，用传输策略密封其中的正文；短头只调用同一个 PB 正文步骤。AUDP 的 AEAD 接收原始头、显式 nonce 和 cipher，不再把 AAD 拷进 `head.crypto.aad`。注册禁用压缩，短头传输记录也不压缩，业务编码块只压缩一次。现有 `unpack_message` 会接受由 `body_size` 截出的前缀并允许填充，AUDP 策略须先严格核对实际长度和允许的填充再调用共用步骤。[帧编解码](../src/atbus_connection_context.cpp) · [消息入口](../src/atbus_message_handler.cpp)
+
+### message_head 字段复用
+
+接收端先独立验证一个 UDP 包，再解析其中的 record 和 ACK；一个非首片可能完全不含 `message_head`。因此，消息字段随原编码块发送一次，分片、合包、重传以及无业务正文的控制包都能在读取消息头前完成处理。[message_head 定义](../include/libatbus_protocol.proto) · [编码与解码](../src/atbus_connection_context.cpp)
+
+| 已有字段 | AUDP 如何使用 |
+| --- | --- |
+| `sequence` | 继续关联逻辑消息的请求和响应。调用者可指定序号，响应可回显请求的序号；同一条大消息可跨多个源符号，同一符号也可含不同序号的消息。因此 PN、MID、SID 各自分配。缺失首片时仍可按 MID 重组或按 SID 修复。[消息发送](../src/atbus_node.cpp) · [响应构造](../src/atbus_message_handler.cpp) |
+| `version`、`type`、`result_code` | 完整消息继续使用 libatbus 版本、业务类型和结果码。长头前缀中的传输版本决定 UDP 解析格式，加密正文的 PB oneof 决定如何读 DATA、ACK、FEC 或 PROBE；后几类可以没有任何逻辑消息。 |
+| `source_bus_id` | 沿用节点与消息路由语义。同一节点可通过一个 socket 建多条连接，临时节点的 ID 还可以为零。接收端按 DCID 找到具体连接和密钥，然后才能读取消息来源。 |
+| `body_size`、`compression` | 由通用编解码器使用，压缩一次、完整重组后解压一次。`body_size` 是压缩前正文大小；`record.total` 是含 vint 和消息头的完整编码块长度。`offset` 属于切片，片长取 PB `payload.size()`，符号长度取实际序列化字节数。 |
+| `crypto`（`algorithm`、`iv`、`aad`） | 沿用已有 AEAD 后端。AUDP 按方向和阶段选密钥，按实际 PN 构造 nonce，用收到的原始传输头作 AAD。消息内的 crypto 字段不能提供副本和独立控制包所需的逐包认证材料。 |
+
+ACK 位图、信用、FEC 组成员和探测尺寸也没有对应的消息头字段。接收限额和模式沿用 `register_data.audp` 在建连时交换；发送方的合包与冗余系数属于本地策略。
+
+## channel_io_stream 的 UDP 扩展
+
+`node::get_iostream_channel()` 已负责创建 `io_stream_channel` 并接入节点的事件循环。AUDP 归入同一模块和 `atbus` 库，由同一个 `io_stream_run` 驱动。现有 `io_stream_connection` 持有 `adapter::stream_t`，其连接池按 fd 索引。同一 UDP fd 可以对应多个 CID，因此 UDP 使用两种独立的类型化句柄：`io_stream_udp_socket` 表示本地绑定，`io_stream_udp_connection` 表示该绑定上的一次 AUDP 会话。[通道类型](../include/detail/libatbus_channel_types.h) · [现有通道接口](../include/detail/libatbus_channel_export.h) · [节点入口](../src/atbus_node.cpp)
+
+### 新文件与职责
+
+| 拟新增文件（相对 libatbus 根目录） | 职责 |
+| --- | --- |
+| `include/detail/libatbus_channel_io_stream_udp.h` | 在现有 `channel` 命名空间声明 UDP socket、逻辑连接、128 位 CID、选项、事件及下表的导出函数。由现有 `libatbus_channel_export.h` 引入。 |
+| `src/channel_io_stream_udp.cpp` | 实现 UDP 绑定、收发、监听、socket 关闭，以及父通道的接入和清理。持有 `uv_udp_t`、就绪队列与调度定时器，负责UDP 收发回调和按本地 CID 分发数据报。 |
+| `src/channel_io_stream_udp_connection.cpp` | 实现逻辑连接的拨号、认证、收发、状态查询和断开。维护每条会话的 PN、信用、分片、合包和 FEC，向 socket 的共享路径调度器提交待发报文。 |
+| `src/detail/channel_io_stream_udp_internal.h` | 两个实现文件共用的私有类型，用于取得父通道 loop 的私有声明，以及供原 `channel_io_stream.cpp` 调用的 UDP 关闭协作接口。 |
+| `test/case/channel_io_stream_udp_test.cpp` | 通过导出接口检查共享 socket、多连接、回调和关闭顺序，并验证 TCP/pipe 与 AUDP 可共用一个父通道。 |
+
+两个实现文件加入已有 `PROJECT_LIB_SRC_LIST`。导出函数按现有方式使用 `ATBUS_MACRO_API` 并在 .cpp 中定义。用于取得 loop 的私有入口沿用当前延迟创建和所有权规则。模块内部在首次成功 bind 时登记父通道与 socket 的归属，收包回调直接取得 socket 上下文。这样可以复用父通道的生命周期，同时保留现有公开结构体布局、用户 `data` 指针和 fd 连接池的语义。[源文件与安装规则](../src/CMakeLists.txt) · [事件循环和关闭流程](../src/channel_io_stream.cpp)
+
+### UDP 与连接管理 API
+
+以下为拟新增的函数及参数约定。`out_*` 是输出参数，`channel` 是已初始化的 `io_stream_channel`。接口在该 channel 的 loop 所在线程上调用，沿用通道的整数错误码约定。
+
+| 拟定调用 | 成功后的行为 |
+| --- | --- |
+| `io_stream_udp_bind(channel, local_addr, options, events, out_socket)` | 在父通道上创建并绑定 UDP socket。允许端口 0；`io_stream_udp_get_local_address(socket, out_addr)` 返回实际绑定地址。bind 后即可从该 socket 拨号。 |
+| `io_stream_udp_get_native_handle(const io_stream_connection *connection) → adapter::udp_t *` | 在所属 loop 上，从UDP 收发回调传入的连接视图借用本次收发的 `uv_udp_t`。普通 TCP/pipe 连接或绑定已关闭时返回空指针。 |
+| `io_stream_udp_listen(socket)` | 允许此 socket 接受新入站握手；重复调用幂等。入站和主动拨号可以共用同一绑定。 |
+| `io_stream_udp_connect(socket, peer_addr, options, out_conn)` | 创建独立 CID 并返回 pending 句柄，可用于取消拨号。对同一地址再次显式调用会得到另一条连接。认证、注册和双向基线探测完成后通知就绪。 |
+| `io_stream_udp_find_connection(socket, local_cid, out_conn)` | 在该绑定上查找已有连接；未命中返回错误。`io_stream_udp_get_connection_info(conn, out_info)` 返回状态、本地 CID、已知的对端 CID 和路径快照。 |
+| `io_stream_udp_get_loss_stats(conn, out_stats)` | 复制该连接本地发送方向的丢包估计、样本覆盖率及接收方向的观测计数。支持就绪前查询和关闭后的最终快照，详见[丢包率统计](#丢包率统计)。 |
+| `io_stream_udp_send(conn, buf, len)` | 在已就绪连接上接纳一个完整编码块；返回成功表示已将借用的字节复制入有界队列，调用方可释放原缓冲。队列已满时同步返回错误，整块均未入队。 |
+| `io_stream_udp_disconnect(conn)` | 取消 pending 拨号或断开指定会话；会话终止通知至多一次，同一 socket 上其他 CID 可继续收发。 |
+| `io_stream_udp_close(socket)` | 停止该绑定接受新操作，结束所属会话，待在途发送与 libuv 关闭回调完成后通知 socket 已关闭。父通道上的其他绑定继续运行。 |
+
+`bind` 的 options 提供该绑定的握手适配器，用于选择凭据、创建每连接的注册上下文及校验和提交对端身份。节点入口安装 libatbus 的默认适配器。低层调用者须提供等价能力，缺少适配器时 bind 返回配置错误。`connect` 的 options 可指定期望的对端身份；调用方已知目标 bus ID 时必须传入并核对。主动拨号的并发数和频率由调用方管理。底层使用地址和 CID 路由已认证报文，节点适配器负责 endpoint 绑定和上线通知。`bind` 的 `options.packet_callbacks` 接受下节的 UDP 收发回调。由 node 创建绑定时，从 `node::conf_t::audp_packet_callbacks` 复制同一份设置，覆盖监听和主动拨号。
+
+`events` 区分主动连接就绪、入站连接就绪、收到完整业务块、连接结束和 socket 关闭。拨号的同步失败不产生句柄或后续事件；已返回的 pending 句柄若握手失败，直接收到一次带原因的连接结束事件。接收回调中的字节在回调期间有效。句柄可由调用方持有至关闭之后，此时查询能辨认终态，发送返回已关闭错误。接收和定时回调持有有效引用并核对 generation。[libuv UDP 请求与回调](https://docs.libuv.org/en/v1.x/udp.html)
+
+`atbus_connection.cpp` 为 `audp://` 选择这些接口，把逻辑连接接入现有的 push、unpack 和断开路径。注册阶段通过私有适配接口调用 `message_handler` 和 `connection_context` 校验、派生密钥及提交注册，业务回调只接收完整且已认证的消息。socket 实现负责 `uv_udp_try_send`、需要排队时的 `uv_udp_send`、数据报接收和按 DCID 分发。TCP/pipe 继续走现有 `io_stream_send` 和 `io_stream_disconnect_fd`。[连接适配](../src/atbus_connection.cpp) · [消息处理](../src/atbus_message_handler.cpp)
+
+父通道的 `io_stream_close(channel)` 沿用现有的回调外调用约定。进入 closing 后先阻止新 bind 和拨号，再发起所有 UDP socket 的关闭，与流连接一起排空。本通道的 UDP 请求、句柄关闭回调和终止事件全部完成后才能释放父通道；通过外部 loop 初始化时，loop 的所有权仍在调用方。
+
+### UDP 收发边界的可选回调
+
+`options.packet_callbacks` 提供两个本地回调。发送时，AUDP 先生成完整数据报，socket 在调用 `uv_udp_try_send` 前执行一次 `pack`。接收时，socket 对 libuv 交付的一个完整数据报执行一次 `unpack`，再把结果交给 AUDP 识别 CID、认证和分发。握手首包和独立控制包也经过这两个入口。两个方向可独立设置，空回调原样传递。例如，发送端可添加云厂商要求的水印；若清洗节点已将其移除，接收端可直接使用默认入口。
+
+两个回调签名相同，均为 `ATBUS_ERROR_TYPE(input, output, scratch, user_data)`。输入、输出均用 `io_stream_udp_datagram` 表示，包含 `io_stream_channel *channel`、`io_stream_connection *connection`、`gsl::span<const io_stream_udp_buffer> bufs` 和 `const sockaddr *addr`。一个 span 的各段依次组成一个数据报。每段由 `base` 和 `len` 描述，socket 在提交时转成原生 `uv_buf_t`。每个绑定提供一个稳定的 `connection` 视图，可通过 `io_stream_udp_get_native_handle` 取得本次收发的 `uv_udp_t`。同一绑定上的所有 CID 及尚未关联 CID 的首包共用该视图。发送给出目的地址，接收给出内核报告的源地址。[回调与缓冲区类型](../include/detail/libatbus_channel_types.h)
+
+调用前 `output = input`。回调在所属 loop 上同步执行，保留 channel、connection 和对端地址，可从 `scratch` 取得段描述符及可写空间，让输出引用输入或 scratch。成功时，通道消费整个输出数据报；失败时，入站包丢弃，出站按本地发送失败处理。socket 在收包时先排除错误和截断；发送遇到 `UV_EAGAIN` 时，将同一份输出交给 `uv_udp_send`，保活缓冲和地址至发送完成。`user_data` 由调用方持有至 socket 关闭通知。[libuv UDP 收发接口](https://docs.libuv.org/en/v1.x/udp.html#c.uv_udp_try_send)
+
+接入方负责让接收端还原发送端交给 `pack` 的完整字节，并为外层加工安排实际链路和收包缓冲所需的空间。AUDP 始终以这份数据报为单位编码、验包和统计。例如 1200 B 的 PROBE 在进入 `pack` 时已是 1200 B，恢复后仍以 `udp_size=1200` 校验。
+
+## 一个 UDP socket，多条连接
+
+每个 `io_stream_udp_socket` 拥有一个绑定好的 `uv_udp_t` 和一张 `local_cid → io_stream_udp_connection` 表，收包、拨号都复用这个 socket。同一对本地和远端 IP、端口也可以同时建立多条连接。每条连接的客户端、服务端分别选择一个在本地绑定内唯一的非零 128 位 CID，以下简称 C、S。发包填写对端分配的 **目的 CID（DCID）**。查表范围是收到该报文的 socket，源地址用于核对路径。v1 固定路径，地址变化时重新注册。
+
+CID 在线上固定为 16 字节，原样收发和比较。默认从已初始化的 `atfw::util::crypto::dh::shared_context::random(output, size)` 取得随机字节；节点通过 `node::get_crypto_key_exchange_context()` 取得上下文。客户端的尝试随机值 A、服务端首次应答的 S 和监听器的 cookie 轮换密钥都用此密码学随机源，生成失败时结束对应操作。S 在本地绑定内还须通过 CID 碰撞检查。客户端的路由 CID 也可用 UUID 或其他算法生成的非零 16 字节值；服务端重新密封首次应答时必须独立随机生成 S，包括重发无状态质询、多 worker 和重启后的首答。全零 DCID 仅用于客户端首包。通道表可用 `std::array<uint8_t, 16>` 作键，哈希覆盖全部字节，命中后按完整键判等。[节点密钥上下文](../include/atbus_node.h)
+
+接入时验证随机源能传递后端错误。当前 atframe_utils 的 OpenSSL 分支用 `!RAND_bytes(...)` 判断失败，OpenSSL 规定只有返回 1 才成功，0 和 −1 均须传为错误。将这两种返回值列入依赖验收，失败后不得使用输出缓冲或退回普通伪随机数。[atframe_utils 随机源实现](https://github.com/atframework/atframe_utils/blob/75a9c27b04e19d4179d9925644d551bf5564140e/src/algorithm/crypto_dh.cpp#L1427-L1453) · [OpenSSL 返回值](https://docs.openssl.org/3.5/man3/RAND_bytes/#return-values)
 
 使用 UUID 时按 RFC 9562 的网络字节序编码。例如 `00112233-4455-4677-8899-aabbccddeeff` 对应 `00 11 22 33 44 55 46 77 88 99 aa bb cc dd ee ff`。从 Windows GUID 转换时，前三个整数字段按大端写入，其余 8 字节按原序复制。[RFC 9562 §4](https://www.rfc-editor.org/rfc/rfc9562.html#section-4)
 
@@ -27,66 +102,137 @@ CID 标识一条传输连接，bus ID 标识 endpoint，PN 标识该连接一个
 
 ## 复用 ATCP 注册握手
 
-**两种传输采用同一组三条消息**。客户端发送带 `access_data`、ECDH 公钥及压缩能力的 `node_register_req`，服务端返回 `node_register_rsp`，客户端用 `handshake_confirm` 确认相应的 `crypto_handshake_data.sequence`。沿用现有 protobuf 字段、公钥表示、access token 签名和完整消息块编码。三条消息无需增加 AUDP 字段。UDP 地址验证和包级保护由下面的外层负责。[注册协议定义](../include/libatbus_protocol.proto) · [消息构造、验签和注册](../src/atbus_message_handler.cpp) · [ECDH 与 HKDF](../src/atbus_connection_context.cpp)
+cookie 请求、质询、回送和完整注册使用现有的 `message_body.node_register_req` / `node_register_rsp`（字段 5/6）。`register_data.audp_handshake` 承载 cookie、时间戳、可选分片和反馈，完整注册另有 `register_data.audp` 接收参数。注册签名、ECDH 公钥、能力协商、bus ID、消息 sequence 和结果码继续由现有注册设施负责。cookie 和时间戳在加密正文中。线上既不传凭据编号，也不传操作阶段；接收方按下表在认证后判定操作。[协议定义](../include/libatbus_protocol.proto) · [注册处理器](../src/atbus_message_handler.cpp)
+
+### 长头与解密入口
 
 ```text
-客户端（本地 CID=C）                                   服务端（本地 CID=S）
-INIT              DCID=0, SCID=C  ──────────────────►  仅生成地址 cookie
-RETRY             DCID=C, SCID=S  ◄──────────────────  返回 cookie
-注册 DATA         DCID=S, SCID=C  ──────────────────►  node_register_req
-注册 DATA         DCID=C, SCID=S  ◄──────────────────  node_register_rsp
-会话 DATA         DCID=S          ──────────────────►  handshake_confirm
-会话 ACK          DCID=C          ◄──────────────────  确认 confirm 已处理
+长头 = "ATBUSUDP"[8] | 版本:u8=1 | 现有 vint(head_size) | PB(message_head)
+     | AEAD密文 | GCM标签[16] | HMAC截断值[16]
+密文的明文 = PB(message_body) | 仅在允许的阶段使用的零填充
 ```
 
-### 地址验证和注册封装
+`message_head.audp` 承载目的和源 CID、客户端随机值 A、显式存在的 PN。两个 CID 和 A 均为 16 B，源 CID 非零，只有客户端首包的目的 CID 为全零。A 每次新凭据尝试用密码学随机源刷新，已选定的 C/S 和路径与该尝试绑定。这些用于查连接或派生密钥的字段必须在解密前可读，cookie 无此要求。头中使用原有 version、sequence、result_code、body_size；外部 head 不宣告消息层 crypto/compression，不在明文头暴露节点身份。包括前缀、vint、完整 PB 头在内的收到字节是 AAD。重序列化的头不能代替它。
 
-长头使用 ASCII `ATBUSUDP`（8 B，无 NUL），整数字段使用网络字节序。只有发起连接的 INIT 可以使用全零 DCID。接收端先核对 magic、版本、类型和长度。客户端按 pending local CID 和预期对端匹配 RETRY，接受一次后固定 S 与 cookie。源 CID（SCID）仅在长头出现。
+长头总长不超过 1200 B。先用现有 vint 工具切出有界的头（v1 最多 256 B），校验长度和最小路由信息。每包最后 16 B 取 `HMAC-SHA256(token, ASCII("atbus/audp/1/long-mac") | 该 AUDP 长头从魔数到 GCM 标签的原始字节)` 的前 16 B。先限速，在 `access_token_max_number` 个本地候选中用常量时间比较标签（现有默认 5），仅唯一匹配才解密一次；已有连接只用绑定的凭据。不同节点的列表顺序可以不同。候选须为获准的至少 32 B 高熵 token，重复凭据去重，授权冲突拒绝。首次尝试未收到有效应答可在总期限内换候选、刷新 A。验真失败静默丢弃，无 cookie 或无授权不能通过常规路径创建半连接。[凭据配置与匹配](../src/atbus_node.cpp)
 
-```text
-long   = magic[8] | version:u8=1 | type:u8 | DCID[16] | SCID[16]
-INIT   = long(type=0x80) | key_id:u32 | padding[12]
-RETRY  = long(type=0x81) | cookie[16]
-注册包 = long(type=0x01 DATA 或 0x02 ACK) | key_id:u32 | cookie[16] | PN:u32
-       | AEAD(body) | tag[16]
-```
+**解密前只确定方向和 CID。** 投给全零 DCID 的长头只可能是客户端首包；投给已有本地 CID 时，按该拨号或连接的本地角色确定方向。监听器收到投给未知非零 DCID 的长头，仅可作为客户端回送 cookie 的注册尝试处理。无论 CID 是否命中，都先限速并核验外层 MAC。使用匹配的 token 为输入、A 为 salt，HKDF-SHA256 的 info 为 ASCII `atbus/audp/1/long/`、一个方向字节（0=c2s，1=s2c）和固定 16 B 的 C、S；首包的 S 为 16 个零。每个方向只派生一把候选 AES-256-GCM 密钥，不靠轮试握手阶段选钥。后续会话短头继续使用 ECDH 派生的独立密钥。
 
-1. INIT 和 RETRY 各 58 B。服务端按本地 CID 生成规则选 S，使用本地短期密钥计算截断至 16 B 的 HMAC-SHA256 cookie，覆盖版本、监听器标识、源 IP/端口、C、S、key ID 和短时桶。服务端在收到首个注册 DATA 前不分配连接。只有带有效 cookie 和有效 tag 的客户端注册 DATA 可新建半连接；未知 CID 上的注册 ACK 同样丢弃。cookie 验证当前/上一桶，恒定时间比较。地址验证、半连接数和尝试速率均设上限。
-2. 注册包复用 DATA 的控制 MID、分片重组和 ACK 实现。两端注册块为 `settings[17] | pack_message(node_register_req/rsp)`，交付通用解包前剥去 settings。settings 按顺序为 `flags:u8 | max_udp:u16 | max_block:u32 | rx_bytes:u32 | rx_mids:u16 | idle_s:u32`，位 0 为 reliable，位 1 为 allow_out_of_order。模式须一致，且 `1200 <= max_udp <= 8972`、`0 < max_block <= rx_bytes`，rx_mids 和 idle_s 非零。注册阶段以 1200 B UDP 负载预算切片，固定预留一个最多 64 KiB 的控制块（含 settings），登记超限直接返回长度错误。始终可靠有序、禁用 FEC 与压缩。大注册表可跨包，丢失只需补缺片。
-3. 注册开始时已有部署配置的高熵 access token。key ID 在本地选择稳定配置项。沿用已有 HKDF-SHA256 和 AES-256-GCM，按方向派生临时注册包密钥：salt 为 cookie，输入为选定 token，info 为 ASCII `atbus/audp/1/reg/c2s` 或 `atbus/audp/1/reg/s2c` 后依次拼接 C、S 各自的 16 个原始字节和大端 key ID，输出 32 B。长头至 PN 的原始字节全部作为 AAD。接收端先校验 cookie 和首片的 AEAD，再原子插入半连接并分配重组内存。启动时要求所选凭据为至少 32 B 的随机 token。此保护使未完成 ECDH 的分片也可先验真，注册中的地址和标签在线上保持加密。
-4. 重发 INIT 不得替换已选的 CID。重复的首片按原连接处理，重复的注册块只触发原有确认或缓存响应。每个被使用的 cookie/CID 对在其有效期内只创建一次注册密钥和 PN 空间，失败或关闭后保留已用记录至 cookie 失效。已建立的 CID 不能重新进入注册。如果无状态选择的 S 恰与另一会话冲突，服务端丢弃此次申请，客户端在拨号超时后以新 C 重试。正在使用的 CID 映射保持原值。重启重新生成 cookie 密钥。这样即使首片被重复送达，也不会重新从 PN 0 使用同一把注册密钥。
+**PN=0 专用于每个方向的首次交换。** 客户端用 S=0、PN=0 密封一次首包；同一尝试只重发缓存的完整数据报。服务端首次应答总是取新的随机非零 S 和 PN=0。无状态质询若需重新密封，必须另取新 S；有状态的合并响应重发原数据报，保留原 S 和密文。客户端固定 S 后，双方后续长头的发送计数都从 1 开始，每次新密封先消耗新 PN（包括本地发送失败）。因此，即使签发质询的监听器没有留下 PN 账本，处理随后注册请求的服务端也不会重复使用首次应答的 PN=0。nonce 仍为八个零字节加大端 PN。同一凭据、A、C、S、方向共用一份递增账本，分片、ACK、重传或状态转换均不重置；旧 cookie 有效期间不得销毁已用标记再以同一组参数建账。在 PN、GCM 密钥使用预算或握手期限耗尽前结束尝试。首包重发命中相同 PN 只可触发限速重报，不能二次提交。[AEAD nonce 唯一性](https://www.rfc-editor.org/rfc/rfc5116.html#section-3.1)
+
+`head.body_size` 给出认证明文中的 PB 正文字节数。仅客户端首包允许在该范围后附全零以满足地址验证的发包预算；其他阶段要求恰好耗尽。填充不进入 PB 解码器，不定义额外 block_len、手写子包头或第二个注册编码块。PB 使用生成的 oneof、presence、bytes 和 repeated 接口，按解析结果做语义检查。认证和握手摘要使用下文指定的原始 AUDP 字节。protobuf 序列化顺序并非跨语言规范。[Protobuf 编码](https://protobuf.dev/programming-guides/encoding/) · [序列化与规范字节](https://protobuf.dev/programming-guides/serialization-not-canonical/)
+
+### 注册状态与 cookie
+
+AUDP 长头的 req/rsp 必须显式带 `audp_handshake`，即使普通完整响应没有 cookie、分片或 ACK，也要设置这个空子消息，使传输外壳与待交给节点的普通注册对象可区分。先确认 `message_body` 的 req/rsp oneof 与解密时已确定的收发方向一致，再看两处 PB presence：有 `register_data.audp` 是完整注册；有 `audp_handshake.fragment` 是分片外壳；两者都没有是控制消息。两者同时出现即拒绝。完整注册按请求、成功响应或下文的模式错误响应校验参数、签名和身份；空的参数子消息应报错，不能降格成控制消息。控制和分片外壳只允许握手字段，不得携带节点身份或 ECDH 数据。源于已认证消息的这些条件和本地状态共同决定下表中的动作。
+
+| 方向和时机 | 正文 | cookie | 接收方动作 |
+| --- | --- | --- | --- |
+| req，DCID=0、PN=0 | 控制 | 空 | 请求地址质询；整包填充至 160 B。 |
+| req，DCID=0、PN=0 | 完整注册 | 空 | 尝试合并注册；整包填充至 1200 B。严格策略可直接回质询。 |
+| rsp，拨号端等待首个应答、PN=0 | 控制 | 16 B | 接受地址质询，固定 S 与 cookie；只推进地址验证流程。 |
+| rsp，拨号端已发完整首包、等待首个应答、PN=0 | 完整注册 | 16 B | 验证签名、身份和关联后接受合并响应，固定 S 与 cookie。 |
+| req，DCID 非零、PN≥1 | 完整注册或分片 | 16 B | 对实际来源验证 cookie；再处理直接注册或接收该片，允许非首片先到。仅这两种组合可在未知非零 DCID 上建半连接。 |
+| rsp，已选质询分支、PN≥1 | 完整注册或分片 | 空 | 单包直接验签，分片完整后验签。成功时计算会话密钥；已认证的模式不兼容响应按下文结束本次拨号。 |
+| req，有合并待确认上下文、PN≥1 | 控制 | 16 B | 仅验证回送的 cookie，可同时确认合并响应的真实 PN；未知连接不能据此建连。 |
+
+非零 `unix_seconds` 只允许且必须出现在客户端首包，建议接受 ±30 s；其他行必须为 0。cookie 为空表示没有回执，有值时严格检查 16 B。首个请求及两种首次应答都禁止携带 ACK。其余行可附已接收的同一 (A,C,S) 反向长头 PN 的 ACK；纯 `audp_packet_data.ack_only` 只允许在已有上下文且 PN≥1 时到达，不能确认 S=0 的首包、无状态质询或任何短头 PN。合并响应的 PN=0 在其有状态账本中可确认。长头 ACK 的 `data_retired` 和 `recovered_sid` 必须为 0。会话 DATA/FEC/PROBE 不出现在长头。表外组合、与本地分支冲突的报文、错误路径或未通过认证的报文都不推进状态；已接纳的重复包按原账本处理。临时节点允许经该凭据授权的零 bus ID，因此不能用 bus ID 是否为零区分控制和完整注册。
+
+服务端用监听器轮换密钥和匹配 token 预派生 `cookie_key = HMAC-SHA256(listener_epoch_secret, ASCII("atbus/audp/1/cookie-key") | token)`，用其对固定编码的版本、监听器标识、实际来源地址/端口、C、S、A 和短时桶取 HMAC-SHA256 前 16 B。验证当前/上一桶和允许的密钥代次。先验证外层 HMAC、解密一次并读取 PB，再验证 cookie；在默认路径中，此前不建半连接、不做 ECDH、不分配重组缓冲。异址、过期或换凭据均不能使用该回执。纯 ACK 不创建会话。
+
+严格监听器在回送 cookie 前仅使用有界的入口限流预算。收到有效 cookie 后，按监听器、凭据、C、A 原子绑定首次接纳的 S 和来源路径，再创建半连接。监听器分别限制每轮入口处理字节、候选 MAC 次数、每来源及每凭据的半连接数，以及全监听器的 ECDH 并发、重组字节和已用记录数。半连接到达固定截止时间即释放；仍有效的已用记录不得为新连接提前腾位。入站 `unpack` 早于凭据识别，按 socket 先限制原始长度、scratch 空间及每轮回调工作量。地址验证前一份输入最多触发一份响应，比较内核交付的输入 UDP 负载和 `pack` 后实际提交的输出长度，超预算就不发送。这些额度约束被连接方的 CPU、内存和回包流量，入口链路带宽的防护由部署侧负责。
+
+大注册先对正常注册消息（含参数与身份，内层无传输头、无 `audp_handshake`）走一次 `pack_message`，保留实际 used 字节，再按原 MID/offset/total 切片；各方向最多 64 KiB，超限直接报错。分片外壳的 payload 只容纳该块的连续字节，不含手工 record 或分片长度。完整重组后走一次 `unpack_message`，校验内外方向、消息类型、sequence、结果码和预算，禁止嵌套分片外壳。单包完整请求或响应本身就是注册对象，直接交给校验与准备步骤，避免为普通情况再套一层 bytes。每个使用过的 cookie/CID 在有效期内只初始化一次注册 PN 账本；关闭后保留已用记录至过期。表满拒绝新建，重启刷新监听器密钥。
+
+### 单包注册与地址验证合并
+
+| 路径 | 第一次往返 | 第二次往返 | 第三次往返 |
+| --- | --- | --- | --- |
+| 默认先验地址 | 地址请求 → cookie 质询 | 回送 cookie 的注册请求 → 注册响应 | 会话 confirm → 会话 ACK |
+| 允许合并且两端注册均装得下 | 单包注册请求 → 含 cookie 的完整响应 | 回送 cookie 与会话 confirm 同轮发出 → 会话 ACK | 已完成注册 |
+| 单包请求收到质询 | 单包注册请求 → cookie 质询 | 直接或分片注册 → 注册响应 | 会话 confirm → 会话 ACK |
+
+以上为无丢包、单片且首选凭据匹配的时序。是否装得下由生成消息的实际编码长度决定。监听器显式允许在地址验证前准备注册时才回合并响应。匹配 token、验证首包的注册签名、身份和模式后，在来源、凭据及监听器配额内暂存 ECDH 和响应。每份有效首包最多触发一份等长或更小的应答，地址验证前不主动重传、不单发 ACK/PROBE、不发布拓扑或执行命令。严格策略、合并 ECDH 额度不足、模式不支持或响应太大时回地址质询；请求太大则先发地址请求。客户端收到已验真的质询后可直接回送 cookie 并分片，无额外往返。监听策略与尺寸回退不豁免身份授权。[UDP 地址验证与应答预算](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1)
+
+启用合并的监听器在处理完整首包前，先从有界表中预留一条分支记录，以监听器、凭据、C、A 去重，绑定首次来源路径、原始请求摘要和选定分支。回退到质询时也保留这条决定；连分支记录都无法预留时丢弃新首包。始终先验证地址的严格监听器可直接签发无状态质询。客户端固定首次接纳的 S，随后拒绝其他 S 的迟到应答。
+
+有状态的合并首答重发时使用缓存的完整密文；PN≥1 的注册响应重传取新 PN，PB 正文字节保持一致。冲突内容、旧尝试、异址包或其他分支的反馈不得覆盖已提交状态。重试不延长截止时间，已用标记保留至首包与 cookie 均过期。撤销凭据时终止使用它的未完成握手。服务端收到有效的纯 cookie 回送只验证地址；先收到有效会话 confirm 也证明对端收到了绑定进会话密钥的 cookie 和临时公钥，可直接提交。confirm 不构成对注册 PN 的物理 ACK。服务端提交后才确认该 confirm，重复 confirm 至多触发重报。
 
 ### 注册确认与会话密钥
 
-AUDP 复用 `send_register` 的构造、`check_access_hash` 的签名语义、`handshake_generate_self_key` 的临时密钥和 `handshake_read_peer_key` 中的公钥解析与共享秘密计算。v1 通过这组现有字段约束为 X25519、HKDF-SHA256 和 AES-256-GCM，校验所选算法、IV/tag 长度、非零序列及共享秘密。注册时核验 key ID 选中的同一份凭据对该消息的 access_data 签名，并检查其获准使用的 bus ID。不能把“配置中任一 token 匹配”的布尔结果当作该身份的授权，空 token 或空签名均拒绝。使用同一 token 的多个节点仅具有该组的身份粒度。
+客户端在完整 `node_register_req` 中带上临时 X25519 公钥、握手 sequence、算法提议和 `register_data.audp`。注册签名沿用 `send_register` 的编码和现有 token 列表遍历，每个配置的 token 各生成一项 `access_data.signature`，接收方必须以本连接外层 MAC 匹配的 token 验证至少一个非空签名，按该凭据授权的 bus ID、角色和命令权限校验身份。共享一个 token 的节点共享该凭据授予的身份范围。长头 MAC 可用于离线核验候选 token，配置应使用密码学随机生成的至少 32 B 凭据。CID 和 PN 都是公开字段，包的真实性由 MAC 或 AEAD 标签验证。
 
-现有 `access_data` 签名覆盖身份、随机数和公钥摘要，其签名文本没有 CID 或传输参数。AUDP 在已有 ECDH 计算处增加私有的方向密钥派生分支。令 T 为 SHA256，按固定顺序输入 `magic | version | key_id | C[16] | S[16] | cookie | 长度:u32 | 请求原始注册块 | 长度:u32 | 响应原始注册块`，两个块均包含各自的 settings。对双方实际收发的字节取 hash，避免重序列化 protobuf。用 T 作 salt、ECDH 共享秘密作输入，HKDF 分别以 ASCII `atbus/audp/1/data/c2s`、`atbus/audp/1/data/s2c` 导出 32 B 会话密钥。服务端先暂存共享秘密，待响应编码完成即派生并清除。ATCP 继续走原有的 KEY/IV 派生分支。AUDP 将会话 cipher 安装在包层，消息层只保留编码与协商后的压缩。v1 到密钥使用期限时排空并重新注册，停用该连接的 ATCP 消息层定时换钥。
+**连接模式。** 请求用 `register_data.audp.flags` 指定整条连接两个方向的业务投递模式。bit 0 表示可靠，bit 1 表示允许乱序，其余位必须为 0。四个合法值依次为 0（非可靠、有序）、1（可靠、有序，默认）、2（非可靠、允许乱序）、3（可靠、允许乱序）。必须有 `audp` 子消息；其中 `flags` 按 proto3 默认值解读，0 也是明确的模式。服务端支持该组合时，成功响应原样回显 flags。客户端逐位核对，任何差异都以协商失败结束。两端分别通告自己的接收额度：`max_udp` 在 1200..8972 B，`0 < max_block <= rx_bytes`，`rx_mids` 在 1..65535，`idle_s` 非零。发送使用对端额度，idle 取双方较短值。
 
-客户端验证成功响应、请求关联和协商结果后，用**会话密钥**发送已有 `handshake_confirm`（可靠控制 DATA）。服务端匹配 C/S、来源路径、阶段和 ECDH sequence，成功提交注册后才用会话密钥 ACK。客户端收到该 ACK 后提交并开放业务。注册长头和会话短头直接决定密钥与 PN/ACK 空间，长头 ACK 只能确认注册包。切换期间保留有界注册期账本以处理迟到包，不能重复提交或重置密钥。两方向都验证 1200 B 可达后开放常规 DATA。
+**模式不支持。** 合法的注册身份请求了不支持的组合或保留位时，服务端先验证地址，再以 `node_register_rsp` 回显请求的消息 sequence，`head.result_code = EN_ATBUS_ERR_CHANNEL_NOT_SUPPORT` 表示本次 AUDP 模式不受支持。沿用完整响应或注册分片的格式，携带服务端身份、按现有规则生成的签名及本端有效接收参数；flags 原样回显供诊断，省略 ECDH 数据，沿用无公钥的注册签名格式。接收端先核对来源、CID、A、关联 sequence、认证和预期身份，再按错误码结束拨号；只有成功响应进入算法校验和密钥派生。直送或分片重传沿用同一长头账本。重复请求可在握手期限内取得相同的错误结果。错误分支不分配会话密钥、不发布 endpoint，也不自动降级重试。[通道错误码](../include/detail/libatbus_error.h)
 
-当前 ATCP `on_recv_node_register_req/rsp` 会调用 `accept_node_registration`、更新拓扑并触发回调，`on_recv_handshake_confirm` 还检查已有 binding。实现应把已有注册处理拆为可复用的“校验/准备”和“提交”两个私有步骤。AUDP 在 pending connection 上保存结果，完成密钥确认后再绑定 endpoint、触发上线/注册事件，提交时重检节点冲突。重复 confirm 仅回 ACK。并发失败只清理本连接。ATCP 维持现有提交时机。握手阶段仅接受注册、确认以及为其服务的传输控制，自定义命令与用户转发在连接就绪后开放。
+**被连接方的计算时机。** 服务端按监听策略完成前述地址或合并额度检查，验签并校验身份、模式、握手 sequence 和算法提议后，即可生成自己的临时密钥对、选择算法并计算 ECDH 共享秘密。v1 要求 X25519、HKDF-SHA256、AES-256-GCM、12 B nonce 和 16 B tag，拒绝全零共享秘密。请求必须提议 v1 套件；首次提议中的 IV/tag 长度允许为 0。成功响应须明确选中 X25519、HKDF-SHA256 和 AES-256-GCM 并给出 12/16 B 长度；KDF 枚举值 0 本身就表示 HKDF-SHA256。服务端序列化成功响应并固定原始字节后即可派生双向密钥并回包。客户端收到匹配且验真的成功响应后才计算同一共享秘密并派生密钥。服务端不用等待客户端先算好密钥，也不为密钥派生增加往返。
 
-## 四种常态包
+实现时从 `handshake_read_peer_key` 提取校验对端公钥、计算共享秘密的内部步骤，ATCP 继续安装既有 KEY/IV，AUDP 使用下文的 transcript。每端先在临时对象中准备本端收发密钥，全部成功后再发布给短头收发路径；任一方向失败即释放临时状态。常规 ping/pong 可继续保活，AUDP 会话的密钥寿命由传输层负责，跳过 ATCP 的定时换钥分支。[连接上下文](../src/atbus_connection_context.cpp) · [注册和 ping 处理](../src/atbus_message_handler.cpp)
 
-每个 UDP 数据报携带一个包。会话短头为 **21 B**，认证标签为 **16 B**。根据本通道的 DCID 索引找到连接，核对来源，再以整段短头作为 AEAD 的 AAD 验真。每组方向密钥的 PN 从 0 开始。nonce 为 `0x0000000000000000 | PN:u32be`。每次 AEAD 加密先消耗新 PN，包括副本、重传、ACK 和 PROBE，即使系统发送失败也不回收。接收端仅在认证成功后推进防重放窗口。每方向达到密钥使用期限或保守上限 2²³ 包前排空并重连，未排空须报告失败。
+双方保存实际完整 req/rsp 的 PB 正文字节 Breq、Brsp：直送时取认证后 body_size 对应的切片，分片时取重组出的原始帧正文。保留首次接受的原始字节用于复发；不由 PB 对象重建签名输入。会话 salt 为 `SHA256("atbus/audp/1/transcript" | 握手分支:u8 | C[16] | S[16] | A[16] | cookie[16] | 注册请求的head.sequence:u64be | SHA256(Breq) | SHA256(Brsp))`，握手分支 0 是质询路径、1 是合并成功；由第一份已接纳的服务端应答（控制或完整注册）在本地锁定，不在线上传输。仅对成功且关联匹配的 req/rsp 派生；以该 salt 和 ECDH 共享秘密，分别用 `atbus/audp/1/data/c2s` 与 `atbus/audp/1/data/s2c` 导出 32 B 会话密钥。ECDH、凭据、密钥空间和 PN 均按连接隔离，排空后换新 CID/密钥，ATCP 保留原 KEY/IV 派生方式。
 
-```text
-+---------+----------+--------+----------------------+---------+
-| kind 1B | DCID 16B | PN 4B  | 加密的 body          | tag 16B |
-+---------+----------+--------+----------------------+---------+
+服务端用新会话的接收密钥验证客户端 confirm，并核对正文的握手 sequence 后提交注册；客户端收到确认这个控制 DATA 的真实会话 ACK 后提交。普通节点在提交时绑定 endpoint 并发布拓扑；临时节点只提交身份和命令权限。本端提交注册、获得自己发出的 1200 B 基线 PROBE 的真实 ACK，并接纳对端基线 PROBE、提交相应 ACK 后才开放业务。探测可与密钥确认并行，合并路径的服务端先验证地址。两端的就绪事件可先后发生。注册后继续施行节点授权。TCP/pipe 普通注册字段和回调语义照旧；通用节点分派拒绝带传输头或 `audp_handshake` 的外层消息，AUDP 适配器消费外壳后才使用共用注册业务逻辑。[注册与确认代码](../src/atbus_message_handler.cpp)
 
-01 DATA   = sid:u32 | symbol
-02 ACK    = base_pn:u32 | received:u64 | data_retired:u32 | recovered_sid:u32
-03 FEC    = first_sid:u32 | count:u8 | xor_symbols[剩余字节]
-04 PROBE  = udp_size:u16 | zero_padding[剩余字节]
+### 自定义命令鉴权
 
-symbol    = mid:u32 | total:u32 | offset:u32 | len:u16 | bytes[len]
-```
+`custom_command_req` 和 `custom_command_rsp` 共用 `custom_command_data.access_key`，可以复用注册使用的 access token 和 HMAC-SHA256。命令签名输入包含时间戳、两个 nonce、`from` 和按顺序拼接的参数字节摘要。它没有注册公钥，也没有覆盖请求/响应类型、参数边界、`head.sequence` 或结果码。AUDP 仍对整个数据报做 AEAD；重组出完整命令后再做消息级鉴权。命令签名本身不能完成地址验证、密钥协商或新建 CID。[签名定义](../include/libatbus_protocol.proto) · [签名构造](../src/atbus_message_handler.cpp)
 
-- **PN 标识物理发送，MID 标识完整消息，SID 标识参与 XOR 的原始分片。** MID 低 31 位在每方向从 1 连续递增，高位区分业务（0）和控制（1）。控制消息与业务共享格式、重组器和发送账本，独立编号。SID 从 1 连续分配，副本沿用原 SID。控制、重新切小的重传片及未参与 FEC 的数据可用 0。所有编号在溢出前结束会话。
-- **ACK** 的位 i 表示 `base_pn - i` 真实收到，位 0 必须为 1，低于 0 的位置为零。迟到超过 63 个位置的包可以另发以该 PN 为 base 的 ACK。这个 64 位字段只限制一包覆盖范围。接收可靠片须先保留有效字节再 ACK，已确认的数据保留至交付或连接失败。纯 ACK 不触发 ACK。建议每收 2 个引发确认的包或最多等待 10 ms 发送一次 ACK，出现缺口、控制完成或收到 PROBE 时立即确认。
-- **接收信用**直接搭载在 ACK 中。`data_retired` 是已连续交付并释放的业务 MID 前缀，初始为 0。发送方按 MID 顺序接纳整块，可靠模式只允许此前缀之后至多 `rx_mids` 条未退休消息，其 total 合计不超过 `rx_bytes`。例如 64 条小消息可共享一个字节预算，无须为每条预留最大消息。收到更新后释放相应信用，并停止这些 MID 的逻辑补发。这个反馈不能代替物理 PN 的 ACK 或 RTT 样本。旧值忽略，越过已发送范围的值拒绝。乱序交付的消息在此前缀追上时返还信用。信用更新丢失时，发送方可发小 PROBE 取得当前 ACK。非可靠业务使用本地有界队列和 TTL，整条丢失也不会卡住发包信用。
-- 控制序列逐条发送，每方向独立预留一个最多 64 KiB 的控制块。注册期与会话期分开记可靠状态，confirm 使用会话期的首个控制 MID。发送端等当前块全部字节确认后才送下一条。接收端在最后一片触发控制状态处理成功后再确认，按消息类型、角色与当前注册阶段校验。注册期间禁用压缩，先校验有界消息头再进入通用解包。若首批业务早于 confirm 的 ACK 到达，已校验对端身份的客户端可在配额内暂存，待本地注册提交后再分发。注册后的包通过 AEAD 仅证明它属于该会话，节点授权和消息校验继续执行。主动关闭走本地断开及对端 idle 超时，v1 不承诺对端立即获知关闭。
+| 路径 | 目前的 libatbus 行为 | AUDP v1 的接入要求 |
+| --- | --- | --- |
+| 命令请求 | `node::send_custom_command` 在配置 token 时生成签名。接收端在调用命令处理器前执行 `check_access_hash`。 | 普通和临时会话都只在就绪后受理。用该会话选定的凭据核验命令签名，检查 `from` 是否获准使用该身份；临时调用方可按策略获准使用 0。 |
+| 命令响应 | `send_custom_command_response` 用响应参数生成签名并回填请求 sequence。当前 `on_recv_custom_command_rsp` 直接向上层转交参数和 sequence，没有对称验签。正常网络请求的自动回包条件还依赖 `kRegFd`。 | 支持在已认证的双向逻辑连接上直接回包。AUDP 适配层在响应回调前验证签名（含错误响应），并核对本连接上待处理请求的 sequence、期望响应方。匹配成功只消费一次；重复或不匹配的响应不能触发业务回调。 |
+
+现有 `check_access_hash` 接受配置中的任一匹配 token，并允许本地无 token 且签名为空；函数自身也未执行协议注释中的时间窗口或 nonce 去重。AUDP 使用同一份签名编码，按已选凭据校验非空签名。同一会话内，PN 和 MID 去重防止传输重试重复执行命令；跨连接重试需要由命令方定义幂等语义。临时节点仍走注册、密钥确认和基线探测，再在原连接上收发命令。若需要在注册前直接执行带签名的命令，那是另一种握手入口，超出本文 v1 状态机。[token 校验](../src/atbus_node.cpp) · [请求和响应处理](../src/atbus_message_handler.cpp)
+
+### libatapp 命令客户端与大消息
+
+**所有尺寸的命令都在注册、密钥确认和双向基线探测成功后走普通 DATA。** 一次调用对应一个 `custom_command_req`，服务端生成一个 `custom_command_rsp`。二者各用发送方向的业务 MID，并沿用同一条请求 sequence。小命令通常放进一个数据报，大命令使用普通消息的压缩、分片、合包、逐包认证、重组和可靠重传。这样服务端分配大块内存前已确认调用方身份和接收额度；握手重试也不会再次执行命令。注册期的 64 KiB 控制块专用于握手。
+
+**现有调用流程。** `app::send_last_command` 从本机应用配置的 `bus.listen` 中选一个地址，清除上游配置，以 `bus_id=0` 启动临时节点。SHM 路径预建目标 endpoint，发送后跳过响应等待。网络路径调用 `connect`，驱动 loop 等 `get_endpoint(conf_.id)`，再安装响应回调，将 `last_command_` 的各项作为独立字节参数交给 `node::send_custom_command`。它在发送后记录响应总数，等待计数变化，最后 reset 临时节点。当前回调忽略 sequence；若在等待中发现 endpoint 或数据连接消失，有些分支只跳出循环，可能返回此前发送成功的结果。[客户端实现](https://github.com/atframework/libatapp/blob/df6b7f6d0f94de34d87dfd11a4ef9decde8b1dff/src/atframe/atapp.cpp#L5581-L5781)
+
+**AUDP 接入时序**
+
+1. 将 `audp://` 加入命令地址选择，作为可等待响应的异步双向通道。默认保留既有候选间的优先级，已有可用地址优先于新增 AUDP，仅配置 AUDP 时选它。同步标志与地址一起从最终胜出的候选取得；当前扫描只要遇见 SHM 就会设标志，Windows 跳过该候选时可能留下错误状态。连接、超时和等待响应均驱动绑定 UDP socket 的同一个 loop。
+2. 临时客户端拨目标 `conf_.id` 时请求可靠、有序模式。认证后的服务端身份须匹配目标，且选中 CID 已可发送业务。等待这条连接就绪或失败，不能只根据 endpoint 出现或全节点连接定时器数量判定。服务端允许命令授权中的零 ID，保留该连接作为回包路径。若监听端只允许不可靠模式，命令客户端在发送前报告模式不兼容。
+3. 发送前在选定连接上登记待处理请求的 sequence 和目标身份，并安装回调。复用 `send_custom_command` 构造参数、签名与带 sequence 的消息；发送和登记须使用同一实际连接。现有带 `send_data_options_t` 的重载可传入 sequence，适配时须将选路结果固定到这次拨号的句柄。入队失败即撤销登记。服务端完整重组并验签后调用现有命令处理器一次，将完整响应经原连接送回，保留请求 sequence。[命令构造与发送](../src/atbus_node.cpp) · [命令执行与回包](../src/atbus_message_handler.cpp)
+4. 客户端仅由匹配连接、响应方和 sequence 的完整已验签响应结束等待，空响应也可完成。消息层读取 `head.result_code`，将协议错误传回命令调用方，成功响应再按现有方式输出。包 ACK 或本地写完成只推进传输。共用一个由 `initialize_timeout` 限定的截止时间；若响应先于关闭到达，保留响应结果，若先超时或断连则明确返回错误。此时命令可能已经执行，客户端不能在新连接上自动重发。收到完整响应后立即调度最后的 ACK，在有界收尾时间内处理待发反馈和本地发送回调，再 reset。对 `stop` 等会关闭服务的命令，服务端也要给已生成的响应保留有界的发送和重传时间。
+
+**大小边界。** 请求参数总字节数遵守现有 `message_size`。服务端构造响应时已有按 `message_size` 裁剪输出并追加说明的逻辑。两个方向都要在签名、编码及可选压缩后，以实际块长检查对端 `max_block`，按整条消息占用 `rx_bytes` 和一个 MID，并限制解压输出。MTU 只决定每片容量。例如 96 KiB 的请求在 1200 B 预算下必然跨包；每片以当时的 MID、offset、ACK 和 FEC 实际 PB 长度选取载荷，完整重组后只执行一次。若最终响应连裁剪说明在内仍超过上限，返回能装入单个业务消息的小型已签名长度错误响应；不分多条命令回调拼接输出。[服务端输出裁剪与客户端输出](https://github.com/atframework/libatapp/blob/df6b7f6d0f94de34d87dfd11a4ef9decde8b1dff/src/atframe/atapp.cpp#L5253-L5397)
+
+## 数据报与消息分片
+
+会话短头保留 `0x40 | DCID[16] | PN:u32be`，用于查连接和构造 nonce。其后是 `AEAD(PB(message_body)) | tag[16]`。整个短头原始 21 B 为 AAD，12 B nonce 为 8 个零字节和网络序 PN。每个新会话的短头 PN 在每个方向独立从 0 递增；重传、副本、纯 ACK、探测和本地提交失败均消耗新 PN。同一方向密钥下严格禁止 PN 回环。每次新密封均计入每方向最多 2²³ 次的预算，包括密封后本地提交失败；同时执行密钥期限、累计 GCM 数据块和失败验证次数的限制。
+
+认证后只接受 `message_body.audp_packet_data`；其 `record` oneof 有以下四个分支。直接用生成的 `SerializeToArray` / `ParseFromArray` 等正文接口；UDP 边界已经给出密文长度，无额外的记录类型字节、片长或正文帧头。节点普通消息的完整编码块仍通过分片传输，只有重组后才交给 `message_handler::unpack_message`。禁止把传输 oneof 包装成普通业务块递归投递。
+
+| PB 分支 | 字段与规则 |
+| --- | --- |
+| `data` | `sid` 为显式存在的 optional fixed32，发送端始终 set，包括 0，接收端要求 has_sid。0 表示不参加 XOR；非零 SID 标识不可变源符号。相同业务在 FEC 开/关时使用同一 PB 类型、字段和宽度。PB 不承诺字段物理偏移。可选子消息 `ack` 即捎带反馈。 |
+| `data.symbol` | 内容为**一次**序列化的 `audp_symbol` 原始字节，包含 1..32 个 `audp_fragment`。每片的 mid、total、offset 和 payload 都由生成代码处理，长度取 payload.size()。用 bytes 保留精确编码，使接收端无需从 PB 对象重编码就能参与 XOR。副本复用同一份 symbol，可更换 PN 和所带 ACK。 |
+| `ack_only` | 复用与捎带 ACK、注册 ACK 相同的 `audp_ack`。它本身不引发确认。 |
+| `fec` | `first_sid`、`count`、`length_xor` 和 `parity` 标明单丢恢复所需的全部信息。 |
+| `probe` | `udp_size` 等于含短头和 tag 的实收 UDP 负载长度；`padding` 为零字节串。仅该分支可用作尺寸探测。 |
+
+MID 标识一个完整编码块。每方向的业务和控制分别分配低 31 位序号，从 1 递增；最高位分别为 0 和 1。注册期、会话期的控制序列独立，控制 MID 不占业务退休前缀。SID 在同方向、同阶段从 1 连续分配；ACK、FEC、PROBE、注册片和重新切分的重传不分配 SID。DATA、FEC、PROBE 引发真实 PN 确认；一次业务 DATA 可携带多个 MID 的分片。会话控制 DATA 每包只装一个控制 MID 的一片。
+
+**解析顺序。** 先校验完整 AEAD，再限长解析外层 PB 和一次 symbol。校验实际 oneof、必需 presence、phase、枚举、fragment 数、长度与信用、同 MID 的 total 及重叠字节、捎带 ACK。所有检查通过后再一次性保留片段、释放反向在途字节或调用业务；资源不足不确认。未知 oneof/缺失 record 拒绝，已知消息的普通未知字段按 PB 兼容规则处理，不能赋予权限。PB 解析到边界并限制总字节和递归深度；单包大小已经限定，额外限制语义项数。对可重复出现的标量及 oneof 按生成解析器的统一语义解释，各校验和状态处理就同一解析对象进行，不额外手写 tag 扫描器。
+
+### 编号耗尽与新会话
+
+发送端用加宽整数检查下一次分配。长头在 PN 或密钥预算耗尽前终止本次尝试，再拨号须取新 A；已缓存的首包只允许原字节重发。短头 PN、业务和控制 MID、非零 SID 在各自空间内都不回环。FEC 组跨过 `UINT32_MAX` 前结束；SID=0 始终保留原义。ACK 的 `base_pn`、`data_retired`、`recovered_sid` 只引用被反馈方向的对应账本，不独立分配。
+
+每个发送方向设软阈值，在包数、密钥寿命或编号的硬上限前为已接纳的可靠范围、必要的 ACK 和 PTO 留出排空预算。达到软阈值就停止接纳新业务和安排主动冗余；在余量和固定截止时间内完成旧连接上的交付。到达任一硬上限立即停用相应密钥，仍无结果的操作随连接结束报告失败或结果未知。主动方按正常拨号流程建立新 CID、新临时密钥和独立账本；旧 MID、信用、FEC 组及未确认命令不跨连接搬运或自动重发。`io_stream_udp_send` 的成功仅表示本地入队，终止原因经原连接结束事件通知。以每方向每秒密封 10 万个包计算，2²³ 次约为 84 秒，持续负载也须走通这条路径。
+
+消息层沿用自己的编号分配器。`node::allocate_message_sequence()` 在 64 位回环时跳过 0，本地握手分配器跳过 0 和 1；`handshake_confirm_data.sequence` 回显握手序号，confirm 的消息头另取消息序号。显式或自动分配的请求 sequence 若与同连接待处理请求冲突，不能覆盖原登记。请求超时且结果未知时，须在新连接上才能安全地复用同一 sequence；用于拦截迟到响应的登记也受连接预算约束，满额时结束连接。旧会话回调只访问持有的原连接或匹配的 generation。本地连接或路径 generation 即将回环时，须等引用旧值的回调和发送账本排空才可复用该值，或为新对象分配独立身份。[业务序号](../src/atbus_node.cpp) · [握手序号](../src/atbus_connection_context.cpp) · [confirm 构造](../src/atbus_message_handler.cpp)
+
+### ACK、信用与重传
+
+- `received` 的位 i 表示真实收到 `base_pn - i`，仅记录通过认证且已接纳的引发确认的 PN。位 0 为 1，越过零的位必须为 0。间隔大于 63 的待确认 PN 另选 base 发 ACK；ACK 位图宽度、在途上限和防重放窗口分别管理。校验 ACK 所属阶段、方向及其置位的 PN 是否实际发出；重复确认或已退出保留范围的旧反馈忽略，未发 PN 不可释放账本。已判丢 PN 的第一次迟到确认在保留期内可纠正丢包统计，不能再次结算在途字节或增加拥塞窗口。确认某 PN 后将它包含的全部 `(MID, offset, len)` 并入已收范围；每个实际发出的 PN 独立结算一次在途字节。
+- 优先附带在**当前可发**的反向 DATA 中，额外开销取带/不带该 `audp_ack` 的完整 `message_body.ByteSizeLong()` 之差。以首个尚待确认的接收时刻固定截止时间，后续收包不延后。原型起点为每收 2 个引发确认的包，或最多等待 10 ms；新缺口或补洞、注册控制、PROBE、接收额度刚释放且此前已用尽时立即反馈。累计未反馈的业务字节或 MID 达到对应授信的一半时也提前反馈（阈值最少 1）。接收方看不到对方的实时拥塞窗口，不能依赖猜测窗口何时占满。[QUIC 确认策略](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2)
+- 到阈值或截止点时，若反向数据受 pacer、拥塞窗口、信用阻塞或空间不足，立即调度限速的 ACK_ONLY，给反馈保留发送队列容量。刷新 ACK 成功交给本地发送队列后再清本次待发标记，提交失败或异步报错则保留或重建反馈；同一 PN 的已认证重复包可触发限速重报，不能重复交付、续期或计入新收包数。`ack_delay_ms` 是此 base 从接纳到生成 ACK 的单调毫秒差（饱和于 65535）。仅对新确认且有发送时间的 base 采样，握手不扣延迟，会话中扣除值限于 10 ms 且不能使调整后的 RTT 低于已测 min_rtt。PTO 计入对端允许的 ACK 等待。[RTT 与 PTO](https://www.rfc-editor.org/rfc/rfc9002.html#section-5)
+- **接收信用**直接搭载在 ACK 中。`data_retired` 是已连续交付并释放的业务 MID 前缀，初始为 0。发送方按 MID 顺序接纳整块，为每个 MID 首次发送前预留一次该块的完整 total，可靠模式只允许此前缀之后至多 `rx_mids` 条未退休消息，其 total 合计不超过 `rx_bytes`。例如 64 条小消息可共享一个字节预算，无须为每条预留最大消息。收到更新后释放相应信用，并停止这些 MID 的逻辑补发。这个反馈不能代替物理 PN 的 ACK 或 RTT 样本。旧值忽略，越过已发送范围的值拒绝。乱序交付的消息在此前缀追上时返还信用。信用更新丢失时，发送方可发小 PROBE 取得当前 ACK。非可靠业务使用本地有界队列和 TTL，整条丢失也不会卡住发包信用。
+- 控制序列逐条发送，每方向独立预留一个最多 64 KiB 的控制块。注册期与会话期分开记可靠状态，confirm 使用会话期的首个控制 MID。发送端等当前块全部字节确认后才送下一条。接收端在最后一片触发控制状态处理成功后再确认，按消息类型、角色与当前注册阶段校验。注册期间禁用压缩，先校验有界消息头再进入通用解包。若对端业务早于本地就绪，已经安装会话密钥并校验对端身份的一方可按接收配额暂存已认证的完整块，待本地就绪后分发；无法暂存时不确认该 DATA。注册后的包通过 AEAD 仅证明它属于该会话，节点授权和消息校验继续执行。主动关闭走本地断开及对端 idle 超时，v1 不承诺对端立即获知关闭。
 
 ## 投递与丢包恢复
 
@@ -97,19 +243,83 @@ symbol    = mid:u32 | total:u32 | offset:u32 | len:u16 | bytes[len]
 | 非可靠、有序 | 前置 MID 已交付或已到期 | 保留主动冗余，超时跳过整段缺口，不补发 DATA |
 | 非可靠、允许乱序 | 一旦完整立即交付一次 | 保留主动冗余，超时丢弃未完成消息，不补发 DATA |
 
-非可靠重组时间建议从 250 ms 起配。首次见到残片或更高 MID 暴露一个缺口时，以本地单调时钟起算。重复包不续期。这样前一条消息连首片都没到也能释放后继。窗口内保留已交付及已过期位图，连续退休的前缀压成一个下界。迟到的原件、副本和修复包都不能触发二次分发。
+非可靠重组时间建议从 250 ms 起配。首次见到残片或更高 MID 暴露一个缺口时，以本地单调时钟起算。重复包不续期。对可接纳的前向 MID 距离、活跃 MID 和缺口区间数设上限；以区间或环形位图表示缺口，不按对端报出的跨度分配数组。这样前一条消息连首片都没到也能释放后继。窗口内保留已交付及已过期位图，连续退休的前缀压成一个下界。迟到的原件、副本和修复包都不能触发二次分发。
 
-可靠和非可靠共用按线上字节计的 NewReno 窗口、在途账本和 pacer。DATA、FEC、主动副本、重传和引发确认的控制包都占预算。ACK 只对实际物理 PN 更新 RTT 和拥塞状态。初始 RTT 可取 333 ms，初始窗口 `min(10D, max(2D, 14720))`。采用 3 个包或 `9/8 × max(latest_rtt, srtt)` 的丢失阈值，须先观察到更大的已确认 PN。没有新 ACK 时以 PTO 指数退避发探测。可靠模式才重排仍缺的字节范围，非可靠模式仅回收在途记账。为简化 ACK 不编码延迟，RTT 采样含接收端最多 10 ms 的合并等待。可靠数据长期没有进展时明确报错。仅收到保活响应不能延长可靠发送期限。[RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html)
+可靠和非可靠共用按实际 UDP 负载字节计的 NewReno 窗口、在途账本和 pacer。DATA（含附带 ACK）、FEC、主动副本、重传和 PROBE 都占预算。初始 RTT 可取 333 ms，初始窗口 `min(10D, max(2D, 14720))`。同阶段同方向有更晚的真实 PN 被确认后，按 3 个后续在途包被确认或 `9/8 × max(latest_rtt, srtt)` 判丢。每个 PN 的在途字节只结算一次。独立的大尺寸 MTU 探测失败释放其在途字节，不单凭这次失败收缩拥塞窗口。没有新 ACK 时按 PTO 指数退避，允许有界探测打破满窗停顿。可靠模式重排仍缺的字节范围，无须等 FEC 组超时；非可靠模式仅回收在途记账。保活响应不能延长可靠数据的进展期限。[RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html)
+
+### 丢包率统计
+
+**对外的主指标是本连接发送方向的首发业务 DATA 估计丢包率。** 它回答“有了判定结果的首发数据报中，多少已判丢且仍未收到真实 ACK”。正向报文丢失、对端未接纳、反向 ACK 丢失都可能造成相同现象。读取另一端的发送快照可分析反方向。统计复用已认证的 `received` 和本地发送账本，无需增加探测流量或修改 ACK、protobuf。现有 `connection::stat_t` 的消息收发计数继续按原语义使用。[连接统计](../include/atbus_connection.h)
+
+**采样单位。** 每个实际发出的 UDP 数据报按连接、方向和密钥阶段内的 PN 计一次，字节取完整 AUDP 数据报的长度（含头、密文和标签）。本地发送成功后才计入 `sent`，时间归属用提交时的单调时钟。同步提交失败或异步发送失败另计 `local_send_errors`，预留而未发的 PN 不入样本。实现要容许 ACK 与发送完成回调先后到达；有合法的物理 ACK 就能证明该 PN 已发，两条回调合计只记一个样本。
+
+| 包类别 | 统计口径 |
+| --- | --- |
+| 首发业务 DATA | 所有 record 都是首次发送的业务范围。无论SID 是否为 0、是否捎带 ACK、合了几条 MID，都只计一个 PN。一条大消息跨几个数据报就采几个样本。 |
+| 副本、重传、混合 DATA、FEC | 按发送时的用途分列。全新与重发范围同包归入混合 DATA；主动副本（受 XOR 保护时沿用原 SID）与按缺失范围安排的重传用各自的新 PN。四类各自可计算丢包率，与首发业务 DATA 相加可得业务及其冗余的全部物理发送。 |
+| 注册及会话控制、PROBE、ACK_ONLY | 引发确认的控制 DATA 和 PROBE 各自统计，PROBE 再区分普通探活与候选 MTU 探测，以便发现仅大包失败。ACK_ONLY 只统计发包数和字节数。无状态地址请求、质询和 单包注册首包 在 socket 上按握手包计数，和长头注册分片分别列出。以上均不进入首发业务样本。 |
+
+**判定与分母。** 下列计数在同一发送时段、同一包类内计算。每项同时保留包数和字节数，使用 64 位无符号整数。字节丢失率用各 PN 实际长度加权。
+
+| 计数 | 一次 PN 的记账条件 |
+| --- | --- |
+| `acked` | 首次从有效 ACK 位图确认这个 PN，包含判丢后在保留期内确认的 PN。重复 ACK 不增加。 |
+| `declared_lost` | 首次触发上文的包数或时间判丢阈值。位图中的零、PTO 到期、连接关闭和本地发送错误都不能单独触发此计数。 |
+| `late_acked` | 已记 `declared_lost` 的 PN 首次被真实 ACK 确认。同时增加 `acked`，这个 PN 在两种事件计数中各出现一次。拥塞窗口和在途字节不因统计纠正而重复结算。 |
+| `pending`、`unknown` | 已发而既未确认也未判丢时为 `pending`。关闭或废弃该阶段账本时，仍无结论的转入 `unknown`。两者均保留在 `sent` 中。 |
+
+令 `L = declared_lost − late_acked`，`N = acked + L`。估计丢包率为 `L / N`，判丢率为 `declared_lost / N`，样本覆盖率为 `N / sent`。同一统计范围满足 `sent = N + pending + unknown`。有发送但全无反馈或判丢证据时覆盖率为 0，丢包率显示“无样本”；空闲窗口连覆盖率也无样本。有结论但样本稀少时直接展示分子、分母，避免把 `0/2` 解读成链路稳定。
+
+例如首发 100 个数据报，90 个已确认、6 个判丢、4 个待定，估计丢包率为 `6/96 = 6.25%`，覆盖率为 `96/100`。随后其中两个判丢 PN 收到迟到 ACK，估计值降为 `4/96 ≈ 4.17%`，判丢率仍为 `6/96`。即使 FEC 此前已恢复这两个 PN 所携带的全部字节，也要等真实 ACK 才能纠正物理统计。
+
+**查询与保留。** `out_stats` 返回本地 CID、共享路径标识和代次、采样的单调时间，以及各包类的连接累计值。另给出当前路径代次最近 10 个完整秒桶的合计和实际起止时间，并返回首发业务 DATA 每秒的 `L`、`N`、`sent`。连续读取即可区分丢失集中在一秒还是分散在多秒，也能看出哪些秒缺少反馈。新建连接或路径只有几个已结束的桶时，返回实际桶数；尚未结束的一秒计入连接累计值。
+
+以同一 loop 的单调时钟整秒对齐，对每个 PN 按其原发送时间和路径代次归桶。ACK 到达时修正原桶，原桶滚出窗口后只修正连接累计值。路由或出口变化导致共享路径重置时开始新代次，旧代次的反馈只更新连接累计值。汇总共享路径时，在相同代次、发送时段和包类内把各连接的 `L`、`N` 分别相加再相除，汇总方须包含该时段已关闭连接的样本。终态快照在本地发送回调排空后冻结，持有连接句柄期间可读。
+
+判丢后只需为统计保留 PN、阶段、原路径代次、原桶、包类、字节数与是否已纠正。在现有发送历史中保留有限时间和条目数，原型取判丢时 `3 × PTO`（下限 1 秒、上限 30 秒）及每连接最多 4096 条判丢记录，先达者生效。尚未纠正的记录退出时记 `correction_expired`，其判丢结果冻结；可据此看出仍有多少判定失去了纠正机会。历史裁剪不得回收活跃的在途或可靠重传状态。发送、反馈、现有调度和查询时按需推动秒桶，无需为统计逐包设 timer 或发 ACK。
+
+**交付与修复。** 快照另列本地接收的已认证且已接纳的唯一 DATA/FEC/PROBE 数、其中首次到达但 PN 小于此前同阶段最高已接纳 PN 的乱序数，以及重复包数。接收端按首次成功恢复的 SID 计 FEC 修复数；按 MID 计已交付消息和非可靠模式下实际观察到的过期未完成消息。接收端无法观测完全未出现的尾部消息。发送端可同时查看重传、副本及 parity 字节。将这些数与首发丢包率和 RTT 对照，可判断冗余开销及修复效果；`recovered_sid`、`data_retired` 和重传 PN 的 ACK 均不改变原 PN 的物理判定。
 
 ### XOR 和冗余比例
 
-比例 `r = n + f`。每个**首发**业务分片发送一个原件和 n 个副本，小数 f 按方向用定点数累计，满 1 发一份 XOR 并扣 1。副本、ACK、重传和修复包不参与累计。`1/8` 即 8 个原件加 1 个修复包，`1.25` 即 4 个原件加 4 个副本和 1 个修复包。1/8 是 AUDP 的缺省值，QUIC v1 没有规定 FEC 比例。[QUIC v1 帧定义](https://www.rfc-editor.org/rfc/rfc9000.html#section-19)
+拟在 `node::conf_t` 提供本地 `double audp_redundancy_ratio`，`node::default_conf` 设为 `0.125`。监听端和拨号端各自配置自己的发送方向，显式 0 在配置复制时保留。读取配置时一次性换算成以下两个整数，发包热路径只使用这两个整数。
 
-一组保护最多 64 个连续 SID，可跨业务消息。发送端将 **symbol 全部字段及内容**按最长源符号右侧补零后异或。FEC 声明首 SID 和成员数，DATA 无须携带组号或槽号。接收端短期保存最近的已认证源符号（或持有其不可变引用），收到 FEC 时按区间查找。parity 先到也可有界暂存。恰缺一个成员时恢复并重新校验 MID、total、offset 和 len，可在 ACK 的 `recovered_sid` 中报告该 SID，0 表示无报告。发送端按 SID 取消逻辑补发，原包的物理丢失仍计入拥塞。丢了两个成员时一份 XOR 无法恢复。
+1. 只接受有限值。`r <= 0` 时关闭主动副本和 FEC。对 `r > 0`，取 `N = floor(r)`、`f = r − N`。每个首发业务 DATA 调度原件 1 份、额外副本 N 份，共 `1 + N` 次发送。N 超出本地可表示或允许的副本数时返回配置错误，转换前检查，不能截断或回绕。
+2. `f < 1/256` 时关闭 XOR，整数部分照常生效；`f >= 1/256` 时取 `K = floor(1/f + 0.5)`，即正数四舍五入，恰在半整数时向上取整。每 K 个不同的首发业务 DATA 组成一组，生成 **1 个 FEC 包**。`1 <= K <= 256`，K=1 时 parity 就是一份单源修复。接收端直接读修复包的组描述，不需要知道发送方的浮点配置。
+3. 计数发生在切片和合包之后。同一个 DATA 不论合了几条消息或是否捎带 ACK，都贡献一个源包。整数副本重新取 PN、独立密封，保留原 symbol；只发副本时原件与副本均写 `sid=0`，仍按 MID 和字节范围去重。副本、FEC 和重传不递归生成冗余；握手、会话控制、独立 ACK 和 PROBE 按各自的发送或重试规则运行。所有冗余占实际发送、拥塞和 pacing 预算。
 
-数据立即发，组满、路径尺寸变化或组龄到达约 10 ms 时封组。未满 1 的信用留给下一组，低流量残组可以没有 parity。关闭或变更 FEC 时封组，限制缓存组数、符号数和字节数。主动副本按 pacer 错开发送，非可靠 TTL 到期即撤销未发冗余。比例可大于 1，建议本地配置上限 4。
+| 配置 r | 每个首发 DATA 的额外副本数 N | XOR 发送间隔 |
+| --- | ---: | --- |
+| `-1`、`0` | 0 | 关闭 |
+| `0.125`（默认） | 0 | 每 8 个源包 1 份 |
+| `1`、`1.003` | 1 | 关闭 |
+| `1.11` | 1 | 每 9 个源包 1 份；满组为 9 原件 + 9 副本 + 1 FEC，共 19 个 UDP 数据报 |
+| `2.25` | 2 | 每 4 个源包 1 份 |
+| `1/256`、`1 + 1/256` | 分别为 0、1 | 每 256 个源包 1 份 |
 
-首版使用固定比例。可选自适应只改变本地发送策略，线格式不变。以首发 DATA 的物理丢失率做 EWMA，配合 FEC 修复数、残余重传、RTT 膨胀和冗余字节评估。多个 RTT 且有足够样本才调一档。出现拥塞先降速，持续随机丢包才增加冗余。实际默认档位以尾延迟和每个有效字节的传输成本决定。
+**组描述。** `audp_fec.count` 是 PB uint32，直接写实际源符号数 1..256。256 由 protobuf varint 编码。用加宽整数验证非零 first_sid 及 `first_sid + count − 1` 不回绕；所有成员属于同一连接、方向和密钥阶段。重复收到同一 SID 只贡献一次。
+
+**变长 XOR。** 令每个源符号为 `data.symbol` 内的原始 bytes，长度为 lᵢ。发送端缓存这份字节或增量累加，写 `length_xor = l₁ XOR … XOR lₖ`，`parity` 是右补零到 `L = max(lᵢ)` 后的逐字节 XOR。不包含 SID、PN、ACK、PB 外壳、密文或标签。接收端对已认证的同组源字节作同一运算。恰缺一项时，用 length_xor 与各已知长度异或取回缺项长度，要求在 1..L、补零区全零、完整组最长恰为 L；只解析恢复出的该长度字节，并走普通 symbol 的整批语义和信用检查。即使两种 PB 编码解析成相同对象，也不能用重新序列化的内容参加同组 XOR。[Protobuf 序列化顺序](https://protobuf.dev/programming-guides/serialization-not-canonical/)
+
+例如 SID 41 中合了两条完整消息，42 中是一条大消息的前 320 B，43 中是其尾片及另一条小消息。FEC 发 `first_sid=41, count=3`，覆盖 41..43。42 丢失时，可恢复该字节范围并在 ACK 的 `recovered_sid` 中报告 42（0 表示无报告）。恢复了合包符号则报告一次 SID，覆盖其中全部范围。收到报告只取消这些范围的逻辑补发；不能推断丢失报文的 PN、RTT、附带 ACK 或探测结果。两个符号同时丢失时由可靠重传补齐。报告丢失或晚到时，正常重传及按 MID 范围去重仍保证正确。
+
+**组的生命周期。** 首发 DATA 可立即发送；发送端跨 flush 增量 XOR，只保留当前组的首 SID、成员数和最多 L 字节的累加器。收满 K 个不同源包才生成 parity，发包间隔和普通调度唤醒不清零组进度。切换配置或密钥、关闭时结束未满组，不为尾组额外补发 FEC，也不把旧成员算进新组。SID 在同阶段持续递增。已分配 SID 的源包遇本地发送失败时，可用新 PN 再送同一 symbol；每个 SID 只累入 XOR 一次。若未满组内放弃该源包，则结束该组，从新 SID 开组，保证修复包声明的区间内没有跳号。接收端限制缓存组数、符号数、字节数及寿命；parity 可先到，所需成员已过期时按普通丢包处理。非可靠消息到期时撤销尚未发送的副本。
+
+**MTU 变化。** 每个受保护的源包在发送前同时满足自身长度和 `37 + fec_body.ByteSizeLong() <= D`，D 是该方向已验证的 UDP 负载上限。MTU 上调可继续当前组；新加入的大符号让累加器右补零扩展。MTU 下调时以新 D 重查当前组及待发 parity；仍装得下可继续，超限则结束该组并丢弃无法发送的 parity 或副本。不得截短 XOR 或把重切的字节继续标为旧 SID。仍未确认的可靠范围按新 D 重切，以新 PN、`sid=0` 发送；已发源符号的映射按原寿命保留。接收端依据该修复包的 L 解码，已认证、缓存仍在的旧组不受后来 D 的影响。
+
+首版按配置的固定 N、K 发送。将来若显式启用自适应，只在允许 FEC 的配置下调整后续满组的 K，整数副本数仍由配置决定。在相同路径代次上，从互不重叠且已覆盖多个 RTT 的首发业务 DATA 时段取样，用相同衰减系数分别平滑统计章节定义的丢包数和已判定包数，再取比值。原型只在一个时段有至少 32 个已判定样本且覆盖率达到 90% 时更新；其余时段维持原档。结合 FEC 修复数、残余重传、RTT 膨胀和冗余字节，每次最多调一档。出现拥塞先降速，持续随机丢包才增加冗余。实际默认档位以尾延迟和每个有效字节的传输成本决定。
+
+## 发送端小包合并与 libuv 调度
+
+**发送端默认开启小包合并，额外等待为 0 ms。** 拟在 `node::conf_t` 增加本地布尔项 `audp_send_coalesce`，由 `node::default_conf` 置为 `true`，配置复制时保留显式值。主动拨号和监听端接受的连接均沿用本节点的设置。两端独立选择发送策略，所有 v1 接收端均须解析多条 record，因此注册时无需协商此开关。[节点配置](../include/atbus_node.h) · [默认值和复制入口](../src/atbus_node.cpp)
+
+1. 每次 `push` 把编码块交给所属连接的有界发送队列。首条消息入空队列时，将连接加入通道就绪队列并唤醒 loop 一次。在首次可发送的 flush 中取出此时已排队的数据。只有一条也在当次发送，后续入队不会推迟它。
+2. 开启合并时，按队列顺序将同一连接、同一密钥阶段的业务 record 装入一个 DATA，共用一次 AEAD 和一个 PN。容量按本次路径 D、FEC 和附带 ACK 的实际开销计算，每包至多 32 条。下一条小消息若能独占一包但放不进当前包，就发当前包，从新包继续。大消息按分片规则切分，尾片后的空间可以装后续小消息。注册控制和到期 ACK 按各自的发送时限处理。 私有发送入口可接管已编码块的所有权。每个源 symbol 只序列化一次，首发、副本与 XOR 共用不可变字节。试装时缓存不变字段的尺寸，只更新受本次 record、ACK 及嵌套 varint 长度影响的部分，密封前复核最终实际长度。
+3. 显式设为 `false` 时，每个业务 DATA 只装一条 record。大消息仍按 MTU 分片，ACK 仍可随 DATA 发出。两种设置都服从信用、拥塞窗口和 pacing；等待这些条件恢复期间积累的消息，在开启合并时可于下一次 flush 一起发送。
+
+每个 `io_stream_udp_socket` 复用一个就绪队列、一个 loop 唤醒（例如长寿命 `uv_async_t`）和一个单次 `uv_timer_t`。UDP 接口在所属 loop 上串行更新队列和就绪标志。flush 按连接轮转，每轮设包数或字节上限，有余量才继续发送，有剩余就绪项则再次唤醒。被窗口阻塞的连接等 ACK/信用或 PTO，被 pacer 阻塞的连接等待发送时刻；两者都不在就绪队列空转。
+
+每条连接只在带索引的小根堆保留一个单调时钟截止点，取 ACK、pacing、丢失/PTO、FEC 接收缓存过期、握手、idle 等任务的最早时间。更新局部期限后，只有新堆顶早于已安排的唤醒时才提前设置 timer。原堆顶延后可沿用早一次的唤醒，堆空时停止。触发时批量处理到期连接，按新堆顶设置下一次唤醒。关闭连接时同步移除堆项和就绪项，迟到回调验证 generation。libuv 1.x 对活动 timer 再次 start 会先 stop 再插入定时器堆，逐包更新会增加堆操作。实际吞吐影响取决于连接数、包率和回调负载，应以每秒重设次数、CPU 和入队到发送的 p99 实测。[libuv timer API](https://docs.libuv.org/en/v1.x/timer.html) · [libuv 定时器实现](https://github.com/libuv/libuv/blob/v1.x/src/timer.c)
 
 ## 路径 MTU 和报文预算
 
@@ -128,32 +338,34 @@ symbol    = mid:u32 | total:u32 | offset:u32 | len:u16 | bytes[len]
 
 上述算例以协议定义和设备可承载的帧长为依据。[VLAN 帧长](https://www.cisco.com/c/en/us/support/docs/lan-switching/8021q/17056-741-4.html) · [双标签帧长](https://www.cisco.com/c/en/us/support/docs/switches/catalyst-4000-series-switches/29805-175.html) · [PPPoE 与 RFC 4638](https://www.rfc-editor.org/rfc/rfc4638.html#section-3) · [VXLAN 帧格式](https://www.rfc-editor.org/rfc/rfc7348.html#section-5) · [Google Cloud VPC MTU](https://docs.cloud.google.com/vpc/docs/mtu)
 
-作为接入方式未知时的探测参考，先给标准以太网预留 PPPoE 的 8 B，再按 IPv4 满选项 40 B 或 IPv6 扩展 32 B 估算，得到 `1500 − 8 − 20 − 40 − 8 = 1424 B` 或 `1500 − 8 − 40 − 32 − 8 = 1412 B`。**1400 B** 可作为两种地址族共同的向上探测档，启用 FEC 后刚好装下 **1344 B** 的对齐分片。它仍须探测成功才能用于业务。若实际 PPP/隧道 MTU 或扩展头长度已知，直接使用实际值。探测与 DATA 应使用相同路径、封装和 IP 选项；若 DATA 可能比探测多带扩展头，按最大额外差值给 DATA 留余量，或用同样的最长头重新探测。[QUIC 对 IPv6 基线余量的核算](https://www.rfc-editor.org/rfc/rfc9000.html#section-14)
+作为接入方式未知时的探测参考，先给标准以太网预留 PPPoE 的 8 B，再按 IPv4 满选项 40 B 或 IPv6 扩展 32 B 估算，得到 `1500 − 8 − 20 − 40 − 8 = 1424 B` 或 `1500 − 8 − 40 − 32 − 8 = 1412 B`。**1400 B** 可作为两种地址族共同的向上探测档，按下节格式，启用 FEC 时可装下 **1312 B** 的非尾片。它仍须探测成功才能用于业务。若实际 PPP/隧道 MTU 或扩展头长度已知，直接使用实际值。探测与 DATA 应使用相同路径、封装和 IP 选项；若 DATA 可能比探测多带扩展头，按最大额外差值给 DATA 留余量，或用同样的最长头重新探测。[QUIC 对 IPv6 基线余量的核算](https://www.rfc-editor.org/rfc/rfc9000.html#section-14)
 
 ### atbus 消息实际能装多少
 
-设 D 是该方向允许使用的 UDP 负载。短头 DATA 有 21 B 公共头、16 B tag、4 B SID 和 14 B symbol 描述，共占 **55 B**。启用 FEC 时，修复包的 `first_sid + count` 比 DATA 的 SID 多 1 B，还需能容纳 XOR 后的整个 symbol，按 **56 B** 预算。单片/尾片最多装 `D − 55` 或 `D − 56` 字节已编码 atbus 块。非尾片再向下对齐到 32 B。以下表中 v4/v6 指**内层地址族**，E 为 0，只有首行显式保留扩展空间。
+令 `M` 为实际填完字段的 `message_body`。短头数据报的精确长度是 **`21 + M.ByteSizeLong() + 16`**。对 DATA 先序列化 symbol，再设置 bytes、显式 SID 和可选 ACK；FEC 还要试装能覆盖它的修复包。待组尚未封闭时，按最大可能的 count、长度异或字段开销和截至当前最长 parity 预留，不能指望 PB 省略默认值。片从 32 B 的整数倍候选中选择，尾片可不对齐。字段号、varint 边界、嵌套长度及默认值都影响容量，禁止将算例常数写进调度器。[PB 长度编码](https://protobuf.dev/programming-guides/encoding/)
+
+下表保留常见网络环境的 UDP 预算。最后一列是**具体样例**：业务 mid=1、total=98304、offset=0、一个 fragment、sid=1、无 ACK、FEC count=8、为 length_xor 预留两字节 varint；取同时容纳 DATA 与 FEC 的最大 32 B 对齐载荷。不同 offset 或更大的组可能改变边界。
 
 | 路径或策略 | 内层 IP MTU（B） | UDP 负载 D（v4 / v6，B） | 启用 FEC 的非尾片（v4 / v6，B） |
 | --- | ---: | ---: | ---: |
 | AUDP 建连基线 | IPv6 1280，余 32 B | 1200 / 1200 | 1120 / 1120 |
 | 内层 IP MTU 1280 | 1280 | 1252 / 1232 | 1184 / 1152 |
-| VXLAN，外层 IPv6、underlay 1500 | 1430 | 1402 / 1382 | 1344 / 1312 |
-| VXLAN，外层 IPv4、underlay 1500 | 1450 | 1422 / 1402 | 1344 / 1344 |
-| 默认 1460 的云 VPC | 1460 | 1432 / 1412 | 1376 / 1344 |
-| 传统 PPPoE | 1492 | 1464 / 1444 | 1408 / 1376 |
-| 以太网，含支持标签帧长的 VLAN | 1500 | 1472 / 1452 | 1408 / 1376 |
-| 显式启用 Jumbo 的内网 | 9000 | 8972 / 8952 | 8896 / 8896 |
+| VXLAN，外层 IPv6、underlay 1500 | 1430 | 1402 / 1382 | 1312 / 1312 |
+| VXLAN，外层 IPv4、underlay 1500 | 1450 | 1422 / 1402 | 1344 / 1312 |
+| 默认 1460 的云 VPC | 1460 | 1432 / 1412 | 1344 / 1344 |
+| 传统 PPPoE | 1492 | 1464 / 1444 | 1376 / 1376 |
+| 以太网，含支持标签帧长的 VLAN | 1500 | 1472 / 1452 | 1376 / 1376 |
+| 显式启用 Jumbo 的内网 | 9000 | 8972 / 8952 | 8896 / 8864 |
 
-握手与业务预算不同。INIT/RETRY 各 58 B。注册 DATA 的长头 42 B，加 key ID 4、cookie 16、PN 4，认证头共 66 B。再扣 tag 16、SID 4、symbol 描述 14，注册分片开销为 **100 B**。D=1200 时，注册块单片容量为 1100 B，非尾片为 1088 B。settings 的 17 B 只在整个注册块开头出现一次，单片注册可留给 `pack_message()` 结果 1083 B。
+长头的开销按实际消息计算：9 B 魔数及版本、现有 head 长度 vint、序列化的 `message_head`、`head.body_size` 指定的 PB 正文、允许的填充、16 B GCM tag 和 16 B MAC。用真实签名、公钥、参数、分片和 cookie 构造消息后做整包计量；超过 1200 B 时按注册状态表改走注册分片。以 libatbus 版本 5、sequence=1、外头只带必需路由字段、PN=0 为例，带时间戳 1800000000 的最小地址请求填充前为 120 B，只含 16 B cookie 的地址质询为 132 B，160 B 的请求足以覆盖应答。单包注册首包只在未填充尺寸不超过 1200 B 时才补齐到 1200 B。
 
-普通业务同理。D=1200 且启用 FEC 时单片可装 1144 B 编码块，多片消息的非尾片最多装 1120 B。若 `vint(head_size)` 占 1 B、protobuf 消息头实际为 48 B，单片可装 **1095 B 编码正文**。头长、压缩后的正文和可能的内层填充以 `pack_message().used()` 对应的实际块为准。TCP 的 MurmurHash 和长度 vint 不进入 AUDP 预算。[消息编码](../src/atbus_connection_context.cpp) · [TCP 外层分帧](../src/channel_io_stream.cpp)
+短头实算例：两条完整消息 mid=1/2，payload 分别为 100/120 B，total 取各自长度，offset=0；PB symbol 为 236 B，显式 sid=0 的 DATA 共 287 B。附带 base_pn=100、received=3、其他字段为 0 的 ACK 后为 300 B。1200 B PROBE 的 udp_size=1200、padding 为 1151 个零字节，生成的正文 1163 B，加短头和标签恰为 1200 B。发包统一用 ByteSizeLong 试装、序列化后再核对实际长度；若候选尺寸无法精确填充，改选可表示的探测尺寸，以该探测 PN 的真实 ACK 确认所发尺寸。
 
 ### 按方向探测与回退
 
 - **范围。** 公网默认按 IP MTU 1500 的本地策略限制，IPv4/IPv6 通常通告 1472/1452 B UDP 接收上限。受管内网可显式用现有 `max_udp` 允许按 IP MTU 9000 探测，v1 线字段接受 1200..8972 B。IPv6 在该策略下最多发送 8952 B。对端通告仅表示能接收的完整 UDP 负载，发送端取本地策略、对端上限和已知出口有效 MTU 换算值的最小值作为搜索上界。收到正向确认前只用已验证的尺寸。例如 AWS 部分路径支持 9001 B，而经 Internet Gateway 的上限为 1500 B。本设计将 Jumbo 作为显式策略，默认沿用公网范围。[AWS EC2 路径 MTU](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html)
-- **候选。** 先双向确认 1200。之后从小到大试公共档 `1232、1400`，IPv4 再试 `1464、1472`，IPv6 再试 `1432、1444、1452`。插入按当前出口 MTU 和真实 IP 头换算的上界，去重并滤掉越界值。1464/1432 分别已装得下公网 IPv4/IPv6 最大常规对齐分片，继续升档主要利于更大的单包或尾片。Jumbo 仅在双方允许时追加 `2048、4096、8192、有效上界`，接收缓冲按通告值配置。若一档持续失败，在最后成功与失败尺寸之间收窄，优先验证能多装一个 32 B 分片单元的 `56 + 32 × n`，可在窄区间停止搜索。
-- **确认与黑洞。** 一个发送方向同时只测一个尺寸，PROBE 独立填充到目标 UDP 负载，不参与 FEC，IPv4 设置 DF，IPv6 禁止源端分片。仅在未截断、认证成功且声明长度等于实收长度时 ACK 此 PN。小 PROBE 的回包不能证明大包可达。探测失败不影响已验证 DATA，独立计时器初值 `max(16 s, PTO)`，同一候选最多 3 次并退避。稳定连接约每 600 秒加抖动复探。本地消息过大错误或经验证的 ICMP Packet Too Big 先收紧搜索上界。若其低于在用尺寸，或在用大包持续失败而 1200 B 成功，则立即降低数据预算、封存旧 FEC 组并重切未确认的可靠字节。基线也失败则按连接期限报错。无法保证禁止源端分片时保持保守基线，并报告探测能力受限。探测验证可交付的 UDP 大小，隧道外层有无分片须结合隧道配置或外层抓包判断。[RFC 8899](https://www.rfc-editor.org/rfc/rfc8899.html) · [IPv6 PMTUD](https://www.rfc-editor.org/rfc/rfc8201.html)
+- **候选。** 先双向确认 1200。之后从小到大试公共档 `1232、1400`，IPv4 再试 `1464、1472`，IPv6 再试 `1432、1444、1452`。插入按当前出口 MTU 和真实 IP 头换算的上界，去重并滤掉越界值。相邻候选档也可能容纳同样大小的非尾片，较大的已验证 D 仍可容纳更大的尾片或合包。Jumbo 仅在双方允许时追加 `2048、4096、8192、有效上界`，接收缓冲按通告值配置。若一档持续失败，在最后成功与失败尺寸之间收窄，优先验证用 PB 实际试装能再容纳一个 32 B 分片单元的尺寸，可在窄区间停止搜索。
+- **确认与黑洞。** 一个发送方向同时只测一个尺寸，PROBE 独立填充到目标 UDP 负载，不参与 FEC，IPv4 设置 DF，IPv6 禁止源端分片。仅在未截断、认证成功、零填充合法且 `probe.udp_size` 等于协议层实收数据报的长度时 ACK 此 PN。小 PROBE 的回包不能证明大包可达。探测失败不影响已验证 DATA，探测截止时间的初始间隔为 `max(16 s, PTO)`，同一候选最多 3 次并退避。稳定连接约每 600 秒加抖动复探。本地消息过大错误或经验证的 ICMP Packet Too Big 先收紧搜索上界。若其低于在用尺寸，或在用大包持续失败而 1200 B 成功，则立即降低数据预算、复核旧组及待发 parity 的尺寸，按新预算重切超限的未确认可靠范围。基线也失败则按连接期限报错。无法保证禁止源端分片时保持保守基线，并报告探测能力受限。探测验证可交付的 UDP 大小，隧道外层有无分片须结合隧道配置或外层抓包判断。[RFC 8899](https://www.rfc-editor.org/rfc/rfc8899.html) · [IPv6 PMTUD](https://www.rfc-editor.org/rfc/rfc8201.html)
 - **共享 socket。** 与现有路径拥塞状态一起按本地出口、对端地址/端口、地址族和影响路由的封装参数缓存探测状态。同路径多条 CID 可共用探测证据，发送仍受各自的 `max_udp` 和预算约束。路由、接口或隧道变化时回到基线。收发方向分别验证。
 
 ## Linux 默认值与缓存
@@ -164,12 +376,47 @@ symbol    = mid:u32 | total:u32 | offset:u32 | len:u16 | bytes[len]
 | `/proc/sys/net/core/{rmem,wmem}_{default,max}` | 配置 socket 队列，显式值优先。一个监听 socket 的所有会话共享内核缓冲。用 `getsockopt` 读回实际值，考虑 Linux 双倍记账。 |
 | `/proc/sys/net/netfilter/nf_conntrack_udp_timeout`、`nf_conntrack_udp_timeout_stream` | 单位秒。前者作握手期限参考并受现有确认超时限制，后者初始化会话 idle。可选保活间隔取 `min(udp_timeout, negotiated_idle)/3`。本地 conntrack 值无法保证远端 NAT 的存活时间。 |
 
-配置取 socket 所在网络命名空间的值，文件缺失或无效时 socket 使用系统默认，两个超时回退到 30/120 s，可显式覆盖。用户态按会话独立预算。取 M 为本地最大编码块，B 为监听器可授予的额度，接收数据预算默认 `min(B, max(2×M, udp_rmem_min))`，再把通告的 max_block 限制到预算内。建议初始 rx_mids 为 64。控制、FEC 和解压临时内存另计并受监听器总上限约束。node 的发送缓存上限沿用已有配置。M 还受 `message_size + ATBUS_MACRO_MAX_FRAME_HEADER` 限制。[内核 UDP 参数](https://docs.kernel.org/networking/ip-sysctl.html#udp-variables) · [socket 缓冲](https://docs.kernel.org/admin-guide/sysctl/net.html) · [conntrack 超时](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)
+配置取 socket 所在网络命名空间的值，文件缺失或无效时 socket 使用系统默认，两个超时回退到 30/120 s，可显式覆盖。用户态从监听器总额度中为会话授信，并为半连接、控制、FEC、重放位图及解压临时内存分别设上限。取 M 为本地最大编码块，B 为监听器可授予的额度，接收数据预算默认 `min(B, max(2×M, udp_rmem_min))`，再把通告的 max_block 限制到预算内。建议初始 rx_mids 为 64。node 的发送缓存上限沿用已有配置。M 还受 `message_size + ATBUS_MACRO_MAX_FRAME_HEADER` 限制。[内核 UDP 参数](https://docs.kernel.org/networking/ip-sysctl.html#udp-variables) · [socket 缓冲](https://docs.kernel.org/admin-guide/sysctl/net.html) · [conntrack 超时](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)
 
-**接收热路径。** 先收进 MTU 大小的池化缓冲，验证 tag，再更新 PN 位图或索引 MID。单包可直接从已认证明文同步解包。多片只向最终缓冲的 `buffer + offset` 拷贝，用 32 B 粒度位图记录覆盖。先检查 `offset < total`，再计算 `total - offset` 并检查 `0 < len <= total - offset`。各片起点和非尾片长度均须 32 B 对齐，同一 MID 的 total 和重叠字节须一致。通过预算检查后才能分配。发送 PN 环只放编号、时间、长度和逻辑字节范围，消息缓冲单独持有。环槽带完整编号以区分覆盖。现有 `push(used_span())` 为借用接口，异步发送须复制到有界队列或在私有入口移动块所有权，libuv 发送完成前保证底层缓冲存活。
+**接收热路径。** 协议接收缓冲按本地通告上限从池中分配，截断或超限的数据报直接丢弃。逐包验证标签，整批接纳后再提交 PN。重放位图按方向、密钥阶段有界保存，窗口外迟到包静默丢弃，可靠范围由新 PN 重传。合包内完整的 MID 可在有序条件满足时从已认证、且在回调期间仍持有的 PB bytes 同步解包。PB 解析可能复制 bytes，重组时将有效片段复制到最终缓冲的 `buffer + offset`，用 32 B 粒度位图记录覆盖。先检查 `offset < total`，再计算 `total - offset` 并检查 `0 < len <= total - offset`。各片起点和非尾片长度均须 32 B 对齐，同一 MID 的 total 和重叠字节须一致。通过预算检查后才能分配。发送 PN 环只放编号、时间、长度及所含逻辑字节范围的有界列表，消息缓冲单独持有。环槽带完整编号以区分覆盖。现有 `push(used_span())` 为借用接口，异步发送须复制到有界队列或在私有入口移动块所有权，libuv 发送完成前保证底层缓冲存活。
 
 ## 接入与验收
 
-1. 在地址解析、scheme 通告和 node 的 listen/connect 中接入共享 UDP 通道。`node::connect(addr)` 及其 endpoint 重载目前会通过 `connecting_list_by_channel` 合并同地址在途拨号。保留普通重试的幂等行为，提供显式新建 AUDP 连接的入口（或 connect 选项），返回独立 connection，按本通道 local CID 登记和清理。带 endpoint 的拨号先记录预期身份，确认后才加入 endpoint 的控制/数据连接集合。按连接关闭时通过 connection 句柄操作。地址与 bus ID 都不能作为批量删除同址连接的依据。[当前拨号入口](../src/atbus_node.cpp)
-2. 先打通共用 socket、cookie、原有注册三消息和单片 DATA，再复用同一份分片/ACK/拥塞状态机。可靠开关决定业务是否补发，顺序开关决定完整消息何时分发。最后接上 XOR、路径探测并评估自适应 FEC。
-3. 验收从一对真实 UDP socket 同时建立两条连接开始。验证同地址同 bus ID 的两套 CID 均能注册，各自从 PN 0 发送，交错投递、丢包、重放及关闭其中一条时另一条仍能正常收发。对照 UUID 示例核验线序，以仅前半或仅后半 8 字节不同的 CID 验证独立查表。覆盖两端同时拨号、完整 CID 碰撞与延迟旧包、超长注册块分片、丢失/重复 req、rsp、confirm、ACK，以及错误 token、篡改 DCID/settings 的拒收和注册回调次数。针对 MTU，用不同方向分别模拟 IPv6 1280 加 32 B 扩展头、PPPoE 1492、VLAN 仍为 1500、VXLAN 内层 1450 及 Jumbo 突降到 1500。断言真实 UDP 长度、禁分片、认证确认后升档、过大反馈与黑洞回退、重切后业务可交付。对照 ATCP 老端与既有向量核对注册块内容及 KEY/IV，随后验证四种模式、XOR、路径回退、共享路径拥塞与资源回收。C++ 互操作、真实网络及性能留待原型验收。[现有编解码用例](../test/case/atbus_connection_context_test.cpp) · [签名用例](../test/case/atbus_message_handler_test.cpp) · [TCP 通道用例](../test/case/channel_io_stream_tcp_test.cpp)
+1. 在地址解析与 scheme 通告中加入 `audp://`，由 node 的 listen/connect 适配层从 `get_iostream_channel()` 取得父通道并选择 UDP 绑定。`node::connect(addr)` 及其 endpoint 重载目前会通过 `connecting_list_by_channel` 合并同地址在途拨号。保留普通重试的幂等行为，提供显式新建 AUDP 连接的入口（或 connect 选项），返回独立 connection，按所选 UDP socket 和 local CID 登记和清理。带 endpoint 的拨号先记录预期身份，确认后才加入 endpoint 的控制/数据连接集合。按连接关闭时通过 connection 句柄操作。地址与 bus ID 都不能作为批量删除同址连接的依据。[当前拨号入口](../src/atbus_node.cpp)
+2. 先接入共享 socket、首包认证、PB 长头注册和单片 DATA，隔离节点分派。验证基本注册后再接入单包合并和地址质询回退，再接入业务合包、多片、ACK 和拥塞控制。可靠开关决定业务是否补发，顺序开关决定完整消息何时分发。在发送账本接入 PN 统计与快照查询，用可控 ACK 验证分母和迟到纠正后，再接上 XOR、路径探测并评估自适应 FEC。
+3. 用真实 UDP socket 在同一地址、同一 bus ID 上并行建两条连接。交错投递、丢包、重放和关闭一条，核对另一条的计时、预算及回调。覆盖同时拨号、CID 碰撞（含仅前/后 8 B 不同的 CID）、旧 CID 回包、接收截断、socket 关闭与尚未完成的发送回调。对照既有 ATCP 注册字节、KEY/IV 和编解码向量验收兼容性。[编解码用例](../test/case/atbus_connection_context_test.cpp) · [签名用例](../test/case/atbus_message_handler_test.cpp) · [TCP 通道用例](../test/case/channel_io_stream_tcp_test.cpp)
+
+原型用可控单调时钟和可指定丢包、乱序的收发队列复验下列条件。表中为验收目标。
+
+| 场景 | 必须观察到的结果 |
+| --- | --- |
+| 临时命令连接与双向鉴权 | 允许零 ID 的凭据完成注册和确认后可发送签名命令。服务端不创建零 ID endpoint，响应经原 CID 返回。无效请求签名不执行命令；无效响应签名、错误连接或未匹配的 sequence 不触发响应回调。注册未完成时不执行命令，传输重试不重复调用。 |
+| 命令客户端与分片 | 从仅配置 AUDP 的命令客户端发起调用。分别覆盖单包请求/多包响应、多包请求/空响应及双向大于注册控制块上限的消息。丢失并乱序交付请求中间片、响应尾片，观察补发后参数边界和内容一致，命令执行与完整响应回调各一次。混合 SHM/AUDP 监听时按最终选中地址决定是否等待回包。 |
+| 命令结束与退出 | 只收到包 ACK、收到其他 sequence、目标提前关闭或截止时间用尽，均不能报告命令成功；已校验的错误响应返回协议错误。覆盖超限响应的长度错误、最后 ACK 丢失及 stop 回复期间关闭；检查有界排空和跨连接不自动重发。 |
+| 通道接口与生命周期 | 父通道同时运行 TCP/pipe 和两个 UDP 绑定。同一绑定向同一地址两次 connect，两个 CID 均可单独查找和断开；取消 pending 只产生一次终止事件。关闭一个绑定后另一个和流连接继续收发。存在未完成发送时关闭父通道，返回后无回调访问它，外部 loop 仍可使用。 |
+| UDP 收发回调 | 对同一批已编码数据报，分别走默认透传、发送和接收双向加工、仅在发送端加工并由中间层还原三条路径。逐包比对进入 AUDP 接收入口的字节、原始来源和投递结果。覆盖尚无 CID 的首包和两个 CID 共用同一 socket；1200 B PROBE 在三条路径上均以 1200 B 通过同一校验。 |
+| 回调失败与异步发送 | 截断包不调用 unpack，unpack 失败不进入 AUDP。使 try_send 返回 EAGAIN，并在下一包到来后完成异步发送，核对首包只调用一次 pack，提交的各段、地址和内容仍有效。 |
+| 身份、状态与 PB 分派 | 无效 MAC 不解密，错误标签与截断不解析正文。已验真的地址请求重放不建连接。拒绝表外的方向、PN 和正文字段组合、缺失 SID、未知传输 oneof、嵌套分片、超出预算及不合法的最后一片；窗口和回调均无部分推进。普通 TCP/pipe 的历史消息仍可解码；将 AUDP 传输 oneof、路由头或 cookie-only req/rsp 交给节点分派须拒绝。 |
+| 凭据、方向与降级 | 先以获准的身份完成一次注册。分别保持 token 有效但换成未获准的 bus ID、请求角色或非预期服务端身份，交换 c2s/s2c 的包或密钥，改变一端用于派生的 transcript 字节，注入全零 X25519 共享秘密，以及缺少 v1 套件、选择 NONE/非 AEAD、篡改响应 IV/tag 长度。逐例检查失败发生在对应的身份、算法或密钥确认步骤，均无 endpoint/拓扑发布、业务投递和命令执行。 |
+| 握手时序与密钥向量 | 固定测试凭据、临时密钥和实际 req/rsp 字节，以独立实现的向量比对 transcript、两个方向的密钥和首包标签。暂停响应交付，服务端已完成一次 ECDH 并已回包，客户端尚无会话密钥；放行响应后两端对应方向的密钥相等、反向密钥不同。分别使服务端或客户端的第二把密钥安装失败，短头路径都不可用。正常连接跨过现有 ping 刷新周期后继续收发，ATCP 旧向量仍通过。 |
+| 四种连接模式 | 对 flags=0、1、2、3 逐一发起正常与分片注册。监听器允许时成功响应逐位回显，两端双向按该模式交付；不支持或含保留位时，经地址验证收到带原 sequence 的已认证模式错误，服务端计算 ECDH 共享秘密的次数为 0。另测仅当 flags=0 时省略该标量、缺整个 audp 子消息、成功响应改一个模式位、错误响应丢失或来自旧连接。省略值为 0 的标量仍可成功；缺参数、回显冲突及旧连接响应均不能推进握手。 |
+| 多 token 与凭据轮换 | 客户端候选 [T1,T2] 与监听器 [T2,T1] 或 [T3,T2] 可选中相同凭据；无交集不回包，跨地址、跨凭据、过期 cookie 不创建状态。检查未知来源每包 HMAC 的上限、唯一命中后至多一次 AEAD 和地址验证前的字节预算。 |
+| 监听器资源与恢复 | 为严格和合并监听器分别设置可观测额度，在同一监听器交错合法拨号、无效 MAC、重复首包和未完成注册。严格模式在 cookie 前的半连接、重组及 ECDH 次数均为 0；合并模式受分支记录、凭据、ECDH 和内存额度约束。记录每轮入口回调工作量、实际收发的 UDP 字节和正常拨号结果；加入改变包长的收发回调后仍满足每份首包的 1:1 字节上限。填满配额只影响新准入，已建立会话可继续服务；到期后重新接纳正常拨号，无半连接或过期记录泄漏。 |
+| 随机源与首答 | 覆盖未初始化上下文、后端错误及活动 CID 碰撞。注入 OpenSSL 的 0、−1 时均观察到失败，禁止使用输出或回退。让多个 worker 及重启后的监听器处理同一有效首包，检查每次新密封首答的 S 和方向密钥独立；重发缓存密文不会再次调用密封。 |
+| 合并注册与 RTT | 用生成的对象给单包注册请求和响应增加真实字段，分别构造整包恰好 1200 B 和超限的边界。测到注册响应、confirm ACK 和首条业务的三个时刻。合并成功前两项各省 1 RTT；响应超限直接回地址质询，大请求/响应由有界分片重组，仅分派一次。 |
+| 合并注册的丢包与重放 | 依次丢失、重复、乱序投递 单包请求、合并响应、纯 cookie 回送和 confirm。比较两端从实际 PB 字节计算的 transcript，错误分支或旧 A 不可提交。纯 cookie 回送先到只验证地址，confirm 先到可提交但不能伪造注册 PN 的物理确认。 |
+| 长头 PN 与注册识别 | 在同一 (token,A,C,S) 下记录每次新密封的方向密钥与 nonce。无状态质询用 PN=0，丢弃服务端临时调用栈后，正常响应须从 PN=1 开始；重复首包须得到原密文或用新 S 的质询。合并应答的重发、乱序、延迟的另一分支及伪装为完整消息的空参数子消息均不能重置账本或二次提交。逐行验证注册表，并覆盖参数和分片同时存在、未知 CID 上纯 cookie 回送、首包上 ACK、已选分支后切换应答形态。 |
+| 长短头 PN 耗尽与排空 | 用可注入的初值分别驱动长头末值、短头软阈值和硬上限，在两个方向交错 ACK_ONLY、DATA、FEC、PROBE、本地提交失败和 PTO。每次新密封的 (key, nonce) 唯一，失败发送仍占预算；软阈值停止接纳，硬上限之后密封次数为 0。另以实际 2²³ 预算做持续收发切换，新 CID 的短头 PN 从 0 起；让本地 generation 接近回环，并交错旧包、旧 timer、发送完成回调与新路径统计，均只结算各自的连接和代次。断言旧连接上已确认的可靠消息只交付一次，未确认命令不自动重发。 |
+| MID、SID 与反馈边界 | 注入业务 MID 0x7fffffff、控制 MID 0xffffffff 附近的状态，两者独立用到末值；控制序列不会挡住业务退休前缀。FEC 组分别恰好结束于 UINT32_MAX、超出一项或未满组就换连接。旧片、parity、recovered_sid、data_retired 到达新会话均无效。用 base_pn=0、1、63、64 验证真实位、越零位和预留未发 PN；非法 ACK 不改变信用、在途字节、RTT 或窗口。 |
+| 消息与握手序号回环 | 从 UINT64_MAX 附近驱动业务分配器和本地握手分配器，观察回环后的首值分别为 1 和 2。confirm 正文回显握手序号，消息头独立分配。令显式 sequence 与仍在途的请求重复，并在同序号的新连接请求前后送达旧响应；登记没有被覆盖，只有匹配的响应完成一次回调。 |
+| 默认合包与显式关闭 | 在窗口可用、同一次 flush 前连续提交 3 条可装入一包的小消息。默认配置应发 1 个含 3 条 record 的业务 DATA，关闭后应发 3 个业务 DATA。两端设置相反时，双向均按各自的发送策略发包，对端各交付 3 条消息。单条消息在首次可发送回调发出。 |
+| 合包边界与反馈 | 提交 33 条总字节数可装入一包的小消息，默认按 32+1 拆包；字节先达到 MTU 上限时提前拆包。反向 DATA 能捎带 ACK 时只发一包。单向流、ACK 单独丢失、满窗、反向包恰好装满和信用恢复都能继续发送。纯 ACK 之间无往复，无效末条不能留下半个已接纳批次。 |
+| 浮点冗余和线格式 | 按配置表示例核对原件、副本和 parity；覆盖紧邻 `1/256` 的两侧、整数、`0.4`（K=3）、`0.75`（K=1）、非有限值。`1.11` 连续 18 个源包跨多次 flush 产生 18 个副本、2 个修复包；实际 count=256 能原样往返，首 SID 加组长越界时拒绝。仅发副本时 SID 均为 0，业务只交付一次。对相同载荷和 ACK 状态切换 FEC，核对相同 oneof、显式 fixed32 的 presence 及同载荷的包长；两端配置相反时双向均能解析。长头注册不接受业务 DATA。 |
+| 组尺寸与 MTU | 长短源符号混排，轮流缺最长、最短和中间项；检查 XOR 长度等于最长 symbol、用 length_xor 恢复原始长度及零填充；生成字段顺序不同但语义相同的 PB symbol，核对恢复的原始字节，禁止用重编码结果替换。分别在封组前、parity 排队后和接收旧组中途降低 D，覆盖仍装得下和超限的两种情况，检查新 PN、重切后 SID 为 0、已到修复包仍可使用及无重复交付。 |
+| 变长 XOR 与交付 | 覆盖一条消息跨包、多 MID 合包、parity 先到、各位置单失、双失、恢复报告丢失及重切后原件晚到。在四种投递模式下逐 MID 核对次数、顺序与过期；恢复的符号不生成物理 ACK，真实丢包仍进入拥塞统计。 |
+| 丢包、迟到和无反馈 | 用上述 100 个首发 PN 的样例，分别验证 6/96、4/96 和始终为 96% 的覆盖率。重复和重叠位图、另选 base 确认超过 63 的旧 PN，以及错阶段或无效标签均不重复或越权入账。在全丢、仅反向 ACK 丢和连接闲置三种情况下，核对 PTO、无样本状态及关闭时 `pending → unknown`。 |
+| 合包、FEC 与字节率 | 32 条小消息合成一个 PN，大消息跨多个 PN；原件和副本交错、FEC 已修复、重传成功时分别核对首发包数和交付数。单独发送两个首发包，实际 UDP 负载为 300 B 和 900 B，仅后者按阈值判丢，以独立控制 PN 提供后续确认；预期包丢失率 1/2、字节丢失率 900/1200。纯 ACK、候选 MTU 失败和本地发送失败不污染这两个分母。 |
+| 窗口、路径与容量 | 可控时钟跨秒、跨 10 秒及纠正保留期，分别检查原桶修正、仅累计值修正和超期冻结。填满历史上限检查 `correction_expired`、活跃账本与内存界限。向 10 个等发送量的秒桶分别注入均匀丢包和单秒集中丢包，验证总比率相同、逐秒分布不同。两条同路径连接同窗分别丢 1/2 和 1/98，聚合为 2/100；旧代次反馈或另一方向的包不进入新路径样本。 |
+| MTU 与资源 | 模拟 IPv6 1280 加 32 B 扩展头、PPPoE 1492、VLAN 1500、VXLAN 内层 1450、Jumbo 突降。检查 DATA、附带 ACK 和 parity 的实发长度、禁分片、探测 PN、双方向回退及额度释放。 |
+| 调度与负载 | 分开测单条低频消息、同轮突发、单向满载、多连接持续流。交叉开关合包和 FEC，记录每有效业务字节的拷贝量、分配次数、每报文消息数、ACK_ONLY 比例、timer 重设次数、内存峰值、CPU 及排队到发送 p50/p99，与立即逐包发送比较。loop 忙时单列截止时间超期量。 |
+| 可靠乱序的信用停顿 | 令最早业务 MID 缺一片，后继消息完整交付直到填满 rx_mids 或 rx_bytes。记录停发时长和有效吞吐；补齐首个 MID 后，退休前缀一次推进到连续末端，发送恢复，后继消息不重复分发。 |

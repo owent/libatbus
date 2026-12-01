@@ -37,7 +37,7 @@
 #  include <pthread.h>
 #endif
 
-#define ATBUS_PROTOCOL_MESSAGE_BODY_MAX ::atframework::atbus::protocol::message_body::kHandshakeConfirm
+#define ATBUS_PROTOCOL_MESSAGE_BODY_MAX ::atframework::atbus::protocol::message_body::kAudpPacketData
 #define ATBUS_PROTOCOL_MESSAGE_BODY_MIN ::atframework::atbus::protocol::message_body::kCustomCommandReq
 
 ATBUS_MACRO_NAMESPACE_BEGIN
@@ -267,6 +267,14 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::dispatch_message(node &n, conn
   }
 
   auto body_type = m.get_body_type();
+  // AUDP consumes outer headers and registration controls before node dispatch.
+  if (head->has_audp() ||
+      (body_type == protocol::message_body::kNodeRegisterReq &&
+       m.get_body()->node_register_req().has_audp_handshake()) ||
+      (body_type == protocol::message_body::kNodeRegisterRsp &&
+       m.get_body()->node_register_rsp().has_audp_handshake())) {
+    return EN_ATBUS_ERR_ATNODE_INVALID_MSG;
+  }
   ATBUS_FUNC_NODE_DEBUG(n, _get_binding(conn), conn, &m,
                         "node receive message(command={}, type={}, sequence={}, result_code={})",
                         _get_body_type_name(body_type), head->type(), head->sequence(), head->result_code());

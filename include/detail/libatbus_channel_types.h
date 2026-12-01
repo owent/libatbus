@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <gsl/select-gsl.h>
 #include <lock/seq_alloc.h>
 #include <memory/rc_ptr.h>
 
@@ -75,6 +76,36 @@ using shm_stats_block_error = mem_stats_block_error;
 // stream channel(tcp,pipe(unix socket) and etc. udp is not a stream)
 struct io_stream_connection;
 struct io_stream_channel;
+
+// One scatter/gather list represents one UDP datagram. All views are borrowed.
+struct ATBUS_MACRO_API_HEAD_ONLY io_stream_udp_buffer {
+  const char *base = nullptr;
+  size_t len = 0;
+};
+
+struct ATBUS_MACRO_API_HEAD_ONLY io_stream_udp_datagram {
+  io_stream_channel *channel = nullptr;
+  io_stream_connection *connection = nullptr;  // Transport view of the bound UDP socket.
+  gsl::span<const io_stream_udp_buffer> bufs;
+  const ::sockaddr *addr = nullptr;  // Send destination or observed receive source.
+};
+
+struct ATBUS_MACRO_API_HEAD_ONLY io_stream_udp_packet_scratch {
+  gsl::span<io_stream_udp_buffer> bufs;
+  gsl::span<char> bytes;
+};
+
+// Output starts as input. Output buffers may reference input or caller-provided scratch.
+using io_stream_udp_packet_callback_t = ATBUS_ERROR_TYPE (*)(const io_stream_udp_datagram &input,
+                                                             io_stream_udp_datagram &output,
+                                                             io_stream_udp_packet_scratch &scratch, void *user_data);
+
+struct ATBUS_MACRO_API_HEAD_ONLY io_stream_udp_packet_callbacks {
+  io_stream_udp_packet_callback_t pack = nullptr;
+  io_stream_udp_packet_callback_t unpack = nullptr;
+  void *user_data = nullptr;
+};
+
 using io_stream_callback_t = void (*)(
     io_stream_channel *channel,        // 事件触发的channel
     io_stream_connection *connection,  // 事件触发的连接

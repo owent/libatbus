@@ -19,6 +19,7 @@ using stream_t = uv_stream_t;
 using pipe_t = uv_pipe_t;
 using tty_t = uv_tty_t;
 using tcp_t = uv_tcp_t;
+using udp_t = uv_udp_t;
 using handle_t = uv_handle_t;
 using timer_t = uv_timer_t;
 using shutdown_t = uv_shutdown_t;
@@ -34,4 +35,3 @@ enum class run_mode_t : uint32_t {
 ATBUS_MACRO_NAMESPACE_END
 
 #endif  // LIBATBUS_LIBATBUS_ADAPTER_LIBUV_H
-
