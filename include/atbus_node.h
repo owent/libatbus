@@ -865,6 +865,12 @@ class node final : public atfw::util::design_pattern::noncopyable {
   friend struct node_msg_test_access;
 
   void init_hash_code();
+  bool check_access_hash_impl(const protocol::access_data &access_key, atfw::util::nostd::string_view plaintext,
+                              connection *conn, bool *credential_matched) const;
+  ATBUS_ERROR_TYPE send_message_impl(bus_id_t tid, message_builder_ref_t mb, endpoint::get_connection_fn_t fn,
+                                     endpoint **ep_out, connection **conn_out, const send_data_options_t &options,
+                                     bool local_command);
+  void sign_custom_command(protocol::custom_command_data &body);
 
  public:
   ATBUS_MACRO_API void stat_add_dispatch_times();

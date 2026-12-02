@@ -76,7 +76,12 @@ class ATFW_UTIL_SYMBOL_VISIBLE message {
 
   ATBUS_MACRO_API std::string get_unpack_error_message() const noexcept;
 
+  // Local trust metadata set by the receiving transport.
+  ATFW_UTIL_FORCEINLINE bool is_trusted() const noexcept { return trusted_; }
+  ATFW_UTIL_FORCEINLINE void set_trusted(bool trusted) noexcept { trusted_ = trusted; }
+
  private:
+  bool trusted_ = false;
   std::unique_ptr<::google::protobuf::Arena> arena_;
   std::unique_ptr<message_inplace> inplace_cache_;
   ::atfw::util::nostd::nullable<::atframework::atbus::protocol::message_head*> head_;

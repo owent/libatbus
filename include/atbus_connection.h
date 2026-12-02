@@ -70,6 +70,7 @@ class connection final : public atfw::util::design_pattern::noncopyable {
     kPeerClosed,      /** 对端已关闭 **/
     kServerMode,      /** 连接处于服务端模式 **/
     kClientMode,      /** 连接处于客户端模式 **/
+    kTrusted,         /** Channel may omit per-command access tokens. **/
     kMax
   };
 
@@ -195,6 +196,8 @@ class connection final : public atfw::util::design_pattern::noncopyable {
   ATBUS_MACRO_API connection_context &get_connection_context() noexcept;
 
  private:
+  friend struct message_handler;
+  bool supports_trusted_stream() const noexcept;
   ATBUS_MACRO_API void set_status(state_t v);
 #if !defined(_WIN32)
   friend class connection_address_lock_test_helper;
@@ -292,11 +295,13 @@ class connection final : public atfw::util::design_pattern::noncopyable {
     using proc_fn_t = ATBUS_ERROR_TYPE (*)(node &n, connection &conn, std::chrono::system_clock::time_point now);
     using free_fn_t = ATBUS_ERROR_TYPE (*)(node &n, connection &conn);
     using push_fn_t = ATBUS_ERROR_TYPE (*)(connection &conn, const void *buffer, size_t s);
+    using supports_trusted_stream_fn_t = bool (*)(const connection &conn) noexcept;
 
     shared_t shared;
     proc_fn_t proc_fn;
     free_fn_t free_fn;
     push_fn_t push_fn;
+    supports_trusted_stream_fn_t supports_trusted_stream_fn;
   };
   connection_data_t conn_data_;
   connection_context::ptr_t conn_context_;

@@ -1289,14 +1289,15 @@ ATBUS_MACRO_API int node::send_custom_command(bus_id_t tid, gsl::span<gsl::span<
     arg_ptr->mutable_arg()->assign(reinterpret_cast<const char *>(arg.data()), arg.size());
   }
 
-  if (!get_conf().access_tokens.empty()) {
-    body->mutable_access_key();
-    message_handler::generate_access_data(
-        *body->mutable_access_key(), self_id, static_cast<uint64_t>(random_engine_.random()),
-        static_cast<uint64_t>(random_engine_.random()), gsl::make_span(get_conf().access_tokens), *body);
-  }
+  return send_message_impl(tid, m, &endpoint::get_data_connection, nullptr, nullptr, options, true);
+}
 
-  return send_data_message(tid, m, options);
+void node::sign_custom_command(protocol::custom_command_data &body) {
+  if (!get_conf().access_tokens.empty()) {
+    message_handler::generate_access_data(
+        *body.mutable_access_key(), get_id(), static_cast<uint64_t>(random_engine_.random()),
+        static_cast<uint64_t>(random_engine_.random()), gsl::make_span(get_conf().access_tokens), body);
+  }
 }
 
 ATBUS_MACRO_API ATBUS_ERROR_TYPE node::get_peer_channel(bus_id_t tid, endpoint::get_connection_fn_t fn,
@@ -1631,6 +1632,15 @@ ATBUS_MACRO_API bool node::is_endpoint_available(bus_id_t tid) const {
 
 ATBUS_MACRO_API bool node::check_access_hash(const ::atframework::atbus::protocol::access_data &access_key,
                                              atfw::util::nostd::string_view plaintext, connection *conn) const {
+  return check_access_hash_impl(access_key, plaintext, conn, nullptr);
+}
+
+bool node::check_access_hash_impl(const protocol::access_data &access_key, atfw::util::nostd::string_view plaintext,
+                                  connection *conn, bool *credential_matched) const {
+  constexpr size_t kSha256SignatureSize = 32;
+  if (credential_matched != nullptr) {
+    *credential_matched = false;
+  }
   const endpoint *ep = conn == nullptr ? nullptr : conn->get_binding();
   if (access_key.algorithm() != ::atframework::atbus::protocol::ATBUS_ACCESS_DATA_ALGORITHM_HMAC_SHA256) {
     ATBUS_FUNC_NODE_ERROR(*this, ep, conn, 0, EN_ATBUS_ERR_ALGORITHM_NOT_SUPPORT,
@@ -1662,6 +1672,9 @@ ATBUS_MACRO_API bool node::check_access_hash(const ::atframework::atbus::protoco
         access_key, gsl::make_span(access_token.data(), access_token.size()), plaintext);
     for (const auto &expect_signature : access_key.signature()) {
       if (real_signature == expect_signature) {
+        if (credential_matched != nullptr) {
+          *credential_matched = !access_token.empty() && real_signature.size() == kSha256SignatureSize;
+        }
         return true;
       }
     }
@@ -2928,6 +2941,12 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::send_ctrl_message(bus_id_t tid, message_b
 ATBUS_MACRO_API ATBUS_ERROR_TYPE node::send_message(bus_id_t tid, message_builder_ref_t mb,
                                                     endpoint::get_connection_fn_t fn, endpoint **ep_out,
                                                     connection **conn_out, const send_data_options_t &options) {
+  return send_message_impl(tid, mb, fn, ep_out, conn_out, options, false);
+}
+
+ATBUS_ERROR_TYPE node::send_message_impl(bus_id_t tid, message_builder_ref_t mb, endpoint::get_connection_fn_t fn,
+                                         endpoint **ep_out, connection **conn_out, const send_data_options_t &options,
+                                         bool local_command) {
   if (state_t::kCreated == state_) {
     return EN_ATBUS_ERR_NOT_INITED;
   }
@@ -2963,6 +2982,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::send_message(bus_id_t tid, message_builde
 
     // self command message
     if (message_body_type::kCustomCommandReq == body_type || message_body_type::kCustomCommandRsp == body_type) {
+      if (local_command) {
+        sign_custom_command(*mb.mutable_body().mutable_custom_command_req());
+      }
       self_command_messages_.emplace_back(std::move(mb));  // NOLINT(bugprone-use-after-move)
     }
 
@@ -2998,6 +3020,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::send_message(bus_id_t tid, message_builde
 
   if (0 == head->sequence()) {
     mb.mutable_head().set_sequence(allocate_message_sequence());
+  }
+  if (local_command && !conn->check_flag(connection::flag_t::kTrusted)) {
+    sign_custom_command(*mb.mutable_body().mutable_custom_command_req());
   }
   return message_handler::send_message(*this, *conn, mb);
 }

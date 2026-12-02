@@ -152,6 +152,14 @@ static int node_reg_test_recv_msg_test_record_fn(const atbus::node & /*n*/, cons
   return 0;
 }
 
+static int node_reg_test_recv_trusted_msg(const atbus::node &n, const atbus::endpoint *ep,
+                                          const atbus::connection *conn, const atbus::message &m,
+                                          gsl::span<const unsigned char> buffer) {
+  CASE_EXPECT_TRUE(m.is_trusted());
+  CASE_EXPECT_TRUE(conn != nullptr && conn->check_flag(atbus::connection::flag_t::kRegProc));
+  return node_reg_test_recv_msg_test_record_fn(n, ep, conn, m, buffer);
+}
+
 static int node_reg_test_add_endpoint_fn(const atbus::node &n, atbus::endpoint *ep, int) {
   ++recv_msg_history.add_endpoint_count;
 
@@ -1723,6 +1731,7 @@ CASE_TEST(atbus_node_reg, mem_and_send) {
 
       if (nullptr != test_conn) {
         CASE_EXPECT_TRUE(test_conn->is_connected());
+        CASE_EXPECT_TRUE(test_conn->check_flag(atbus::connection::flag_t::kTrusted));
         // connect的节点是不注册kRegProc的
         CASE_EXPECT_FALSE(test_conn->check_flag(atbus::connection::flag_t::kRegProc));
       }
@@ -1742,7 +1751,7 @@ CASE_TEST(atbus_node_reg, mem_and_send) {
     node2->proc(unit_test_make_timepoint(proc_t, 0));
 
     int count = recv_msg_history.count;
-    node2->set_on_forward_request_handle(node_reg_test_recv_msg_test_record_fn);
+    node2->set_on_forward_request_handle(node_reg_test_recv_trusted_msg);
     CASE_EXPECT_TRUE(!!node2->get_on_forward_request_handle());
     CASE_EXPECT_EQ(
         0, node1->send_data(node2->get_id(), 0,
@@ -1804,6 +1813,11 @@ CASE_TEST(atbus_node_reg, mem_and_send) {
 #if defined(ATBUS_CHANNEL_SHM) && ATBUS_CHANNEL_SHM
 
 static bool node_reg_test_is_shm_available(const atbus::node::conf_t &conf) {
+#  if defined(_WIN32)
+  // Windows uses a session-local file mapping.
+  static_cast<void>(conf);
+  return true;
+#  else
   // check if /proc/sys/kernel/shmmax exists
   if (!atfw::util::file_system::is_exist("/proc/sys/kernel/shmmax")) {
     return false;
@@ -1812,6 +1826,7 @@ static bool node_reg_test_is_shm_available(const atbus::node::conf_t &conf) {
   std::string sz_contest;
   atfw::util::file_system::get_file_content(sz_contest, "/proc/sys/kernel/shmmax");
   return atfw::util::string::to_int<size_t>(sz_contest.c_str()) >= conf.receive_buffer_size;
+#  endif
 }
 
 // 正常首发数据测试 -- 共享内存
@@ -1891,6 +1906,7 @@ CASE_TEST(atbus_node_reg, shm_and_send) {
 
       if (nullptr != test_conn) {
         CASE_EXPECT_TRUE(test_conn->is_connected());
+        CASE_EXPECT_TRUE(test_conn->check_flag(atbus::connection::flag_t::kTrusted));
         // connect的节点是不注册kRegProc的
         CASE_EXPECT_FALSE(test_conn->check_flag(atbus::connection::flag_t::kRegProc));
       }
@@ -1910,7 +1926,7 @@ CASE_TEST(atbus_node_reg, shm_and_send) {
     node2->proc(unit_test_make_timepoint(proc_t, 0));
 
     int count = recv_msg_history.count;
-    node2->set_on_forward_request_handle(node_reg_test_recv_msg_test_record_fn);
+    node2->set_on_forward_request_handle(node_reg_test_recv_trusted_msg);
     CASE_EXPECT_TRUE(!!node2->get_on_forward_request_handle());
     CASE_EXPECT_EQ(
         0, node1->send_data(node2->get_id(), 0,

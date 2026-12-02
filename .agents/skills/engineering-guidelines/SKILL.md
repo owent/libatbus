@@ -7,6 +7,11 @@ description: "Use when: writing or reviewing C++, public headers, template funct
 
 Use this skill before writing or reviewing C++ in `libatbus`.
 
+- Use named constants for numeric values that encode protocol rules, sizes, thresholds, limits, or timings. Reuse an
+  existing constant or define a narrowly scoped `constexpr` whose name conveys the meaning and units.
+- Require explicit comparisons in conditions for pointers and non-`bool` numeric values. Write
+  `if (x != nullptr)` for pointers and `if (0 != x)` for numeric values. A `bool` may be tested directly with `if (x)`.
+
 ## Header and ABI boundaries
 
 - Classify each interface as public library API or non-exported internal code before choosing a visibility marker.

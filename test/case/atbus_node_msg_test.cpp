@@ -408,13 +408,20 @@ CASE_TEST(atbus_node_msg, custom_cmd) {
   unit_test_setup_exit(&ev_loop);
 }
 
-CASE_TEST(atbus_node_msg, custom_cmd_by_temp_node) {
+static void test_custom_cmd_by_temp_node(bool with_token, bool encrypted = false) {
   atbus::node::conf_t conf;
   atbus::node::default_conf(&conf);
   uv_loop_t ev_loop;
   uv_loop_init(&ev_loop);
 
   conf.ev_loop = &ev_loop;
+  if (with_token) {
+    conf.access_tokens = {{'t', 'e', 's', 't'}};
+  }
+  if (encrypted) {
+    conf.crypto_key_exchange_type = atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519;
+    conf.crypto_allow_algorithms = {atbus::protocol::ATBUS_CRYPTO_ALGORITHM_AES_128_GCM};
+  }
 
   do {
     atbus::node::ptr_t node1 = atbus::node::create();
@@ -424,6 +431,18 @@ CASE_TEST(atbus_node_msg, custom_cmd_by_temp_node) {
 
     node1->init(0x12345678, &conf);
     node2->init(0, &conf);
+
+    int registered = 0;
+    const auto on_register = [&](const auto &, const auto *, const atbus::connection *conn, ATBUS_ERROR_TYPE result) {
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, result);
+      if (result == EN_ATBUS_ERR_SUCCESS && conn != nullptr) {
+        CASE_EXPECT_EQ(with_token, conn->check_flag(atbus::connection::flag_t::kTrusted));
+        ++registered;
+      }
+      return 0;
+    };
+    node1->set_on_register_handle(on_register);
+    node2->set_on_register_handle(on_register);
 
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node1->listen("ipv4://127.0.0.1:16387"));
 
@@ -438,7 +457,11 @@ CASE_TEST(atbus_node_msg, custom_cmd_by_temp_node) {
 
     node2->connect("ipv4://127.0.0.1:16387");
 
-    UNITTEST_WAIT_UNTIL(conf.ev_loop, node2->is_endpoint_available(node1->get_id()), 8000, 0) {}
+    UNITTEST_WAIT_UNTIL(conf.ev_loop, registered == 2 && node2->is_endpoint_available(node1->get_id()), 8000, 0) {}
+    CASE_EXPECT_EQ(2, registered);
+    if (registered != 2) {
+      break;
+    }
 
     int count = recv_msg_history.count;
     node1->set_on_custom_command_request_handle(node_msg_test_recv_msg_test_custom_cmd_fn);
@@ -468,10 +491,26 @@ CASE_TEST(atbus_node_msg, custom_cmd_by_temp_node) {
 
     UNITTEST_WAIT_UNTIL(conf.ev_loop, count + 1 < recv_msg_history.count, 3000, 0) {}
 
+    CASE_EXPECT_EQ(count + 2, recv_msg_history.count);
     CASE_EXPECT_EQ(send_data, recv_msg_history.data);
   } while (false);
 
   unit_test_setup_exit(&ev_loop);
+}
+
+CASE_TEST(atbus_node_msg, custom_cmd_by_temp_node) { test_custom_cmd_by_temp_node(false); }
+
+static bool is_key_exchange_available(atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE type);
+static bool is_cipher_available(atbus::protocol::ATBUS_CRYPTO_ALGORITHM_TYPE type);
+
+CASE_TEST(atbus_node_msg, custom_cmd_by_trusted_temp_node) {
+  test_custom_cmd_by_temp_node(true);
+  if (!is_key_exchange_available(atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519) ||
+      !is_cipher_available(atbus::protocol::ATBUS_CRYPTO_ALGORITHM_AES_128_GCM)) {
+    CASE_MSG_INFO() << "[SKIP] X25519 or AES-128-GCM unavailable\n";
+    return;
+  }
+  test_custom_cmd_by_temp_node(true, true);
 }
 
 // 发给自己的命令

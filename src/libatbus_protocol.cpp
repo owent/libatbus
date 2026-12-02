@@ -27,13 +27,15 @@ ATBUS_MACRO_API message::message(std::unique_ptr<::google::protobuf::Arena>&& in
     : arena_(std::move(input_arena)), head_(nullptr), body_(nullptr) {}
 
 ATBUS_MACRO_API message::message(message&& other) noexcept
-    : arena_(std::move(other.arena_)),
+    : trusted_(std::exchange(other.trusted_, false)),
+      arena_(std::move(other.arena_)),
       inplace_cache_(std::move(other.inplace_cache_)),
       head_(std::move(other.head_)),
       body_(std::move(other.body_)) {}
 
 ATBUS_MACRO_API message& message::operator=(message&& other) noexcept {
   if (this != &other) {
+    trusted_ = std::exchange(other.trusted_, false);
     arena_ = std::move(other.arena_);
     inplace_cache_ = std::move(other.inplace_cache_);
     head_ = std::move(other.head_);

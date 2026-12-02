@@ -31,6 +31,8 @@
 ATBUS_MACRO_NAMESPACE_BEGIN
 namespace {
 
+static bool tcp_pipe_supports_trusted_stream(const connection &) noexcept { return true; }
+
 #if !defined(_WIN32)
 static int try_flock_file(const std::string &lock_path) {
   // mkdir if dir not exists
@@ -284,6 +286,7 @@ ATBUS_MACRO_API int connection::listen() {
 
     conn_data_.proc_fn = mem_proc_fn;
     conn_data_.free_fn = mem_free_fn;
+    flags_.set(static_cast<size_t>(flag_t::kTrusted));
 
     // 加入轮询队列
     conn_data_.shared.mem.channel = mem_chann;
@@ -314,6 +317,7 @@ ATBUS_MACRO_API int connection::listen() {
 
     conn_data_.proc_fn = shm_proc_fn;
     conn_data_.free_fn = shm_free_fn;
+    flags_.set(static_cast<size_t>(flag_t::kTrusted));
 
     // 加入轮询队列
     conn_data_.shared.shm.channel = shm_chann;
@@ -423,6 +427,7 @@ ATBUS_MACRO_API int connection::connect() {
     conn_data_.proc_fn = nullptr;
     conn_data_.free_fn = mem_free_fn;
     conn_data_.push_fn = mem_push_fn;
+    flags_.set(static_cast<size_t>(flag_t::kTrusted));
 
     // 连接信息
     conn_data_.shared.mem.channel = mem_chann;
@@ -461,6 +466,7 @@ ATBUS_MACRO_API int connection::connect() {
     conn_data_.proc_fn = nullptr;
     conn_data_.free_fn = shm_free_fn;
     conn_data_.push_fn = shm_push_fn;
+    flags_.set(static_cast<size_t>(flag_t::kTrusted));
 
     // 连接信息
     conn_data_.shared.shm.channel = shm_chann;
@@ -523,6 +529,7 @@ ATBUS_MACRO_API int connection::disconnect() {
   }
 
   set_status(state_t::kDisconnecting);
+  flags_.reset(static_cast<size_t>(flag_t::kTrusted));
   if (nullptr != conn_data_.free_fn) {
     if (nullptr != owner_) {
       int res = conn_data_.free_fn(*owner_, *this);
@@ -608,6 +615,10 @@ ATBUS_MACRO_API void connection::remove_owner_checker() {
 }
 
 ATBUS_MACRO_API connection_context &connection::get_connection_context() noexcept { return *conn_context_; }
+
+bool connection::supports_trusted_stream() const noexcept {
+  return conn_data_.supports_trusted_stream_fn != nullptr && conn_data_.supports_trusted_stream_fn(*this);
+}
 
 ATBUS_MACRO_API void connection::set_status(state_t v) {
   if (state_ == v) {
@@ -714,6 +725,7 @@ ATBUS_MACRO_API void connection::iostream_on_connected_cb(channel::io_stream_cha
 
     async_data->conn->conn_data_.free_fn = ios_free_fn;
     async_data->conn->conn_data_.push_fn = ios_push_fn;
+    async_data->conn->conn_data_.supports_trusted_stream_fn = tcp_pipe_supports_trusted_stream;
     connection->data = async_data->conn.get();
 
     async_data->owner_node->on_new_connection(async_data->conn.get());
@@ -803,6 +815,7 @@ ATBUS_MACRO_API void connection::iostream_on_accepted(channel::io_stream_channel
 
   conn->conn_data_.free_fn = ios_free_fn;
   conn->conn_data_.push_fn = ios_push_fn;
+  conn->conn_data_.supports_trusted_stream_fn = tcp_pipe_supports_trusted_stream;
 
   conn->conn_data_.shared.ios_fd.channel = channel;
   conn->conn_data_.shared.ios_fd.conn = conn_ios;
@@ -1037,6 +1050,7 @@ ATBUS_MACRO_API bool connection::unpack(connection &conn, message &m, gsl::span<
     m.mutable_head().set_source_bus_id(conn.binding_->get_id());
   }
 
+  m.set_trusted(conn.check_flag(flag_t::kTrusted));
   return true;
 }
 ATBUS_MACRO_NAMESPACE_END

@@ -675,9 +675,11 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_custom_command_response(n
     cmd_data->set_arg(*iter);
   }
 
-  generate_access_data(*body->mutable_access_key(), n.get_id(), static_cast<uint64_t>(n.random_engine_.random()),
-                       static_cast<uint64_t>(n.random_engine_.random()), gsl::make_span(n.get_conf().access_tokens),
-                       *body);
+  if (conn == nullptr || !conn->check_flag(connection::flag_t::kTrusted)) {
+    generate_access_data(*body->mutable_access_key(), n.get_id(), static_cast<uint64_t>(n.random_engine_.random()),
+                         static_cast<uint64_t>(n.random_engine_.random()), gsl::make_span(n.get_conf().access_tokens),
+                         *body);
+  }
 
   if (nullptr != conn) {
     ret = message_handler::send_message(n, *conn, m);
@@ -932,7 +934,8 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_custom_command_req(nod
   }
 
   // Check access token
-  if (!n.check_access_hash(cmd_data->access_key(),
+  if (!m.is_trusted() &&
+      !n.check_access_hash(cmd_data->access_key(),
                            make_access_data_plaintext(cmd_data->from(), cmd_data->access_key(), *cmd_data), conn)) {
     std::list<std::string> rsp_data;
     rsp_data.emplace_back("Access Deny - Invalid Token");
@@ -1334,11 +1337,13 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_node_register_req(node
 
   ATBUS_ERROR_TYPE response_code = EN_ATBUS_ERR_SUCCESS;
   endpoint *ep = nullptr;
+  bool credential_matched = false;
   do {
     // Check access token
-    bool check_access_token = n.check_access_hash(
+    bool check_access_token = n.check_access_hash_impl(
         reg_data->access_key(),
-        make_access_data_plaintext(reg_data->bus_id(), reg_data->access_key(), reg_data->crypto_handshake()), conn);
+        make_access_data_plaintext(reg_data->bus_id(), reg_data->access_key(), reg_data->crypto_handshake()), conn,
+        &credential_matched);
     if (!check_access_token) {
       response_code = EN_ATBUS_ERR_ACCESS_DENY;
       break;
@@ -1397,12 +1402,15 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_node_register_req(node
 
   // 仅fd连接发回注册回包，否则忽略（内存和共享内存通道为单工通道）
   if (conn->check_flag(connection::flag_t::kRegFd)) {
-    ATBUS_ERROR_TYPE ret = send_register(::atframework::atbus::protocol::message_body::kNodeRegisterRsp, n, *conn,
-                                         response_code, head->sequence());
-    if (response_code != EN_ATBUS_ERR_SUCCESS) {
+    ATBUS_ERROR_TYPE ret =
+        send_register(message_body_type::kNodeRegisterRsp, n, *conn, response_code, head->sequence());
+    if (ret != EN_ATBUS_ERR_SUCCESS) {
       ATBUS_FUNC_NODE_ERROR(n, ep, conn, 0, ret, "send reg response failed, response_code: {}", response_code);
       conn->reset();
     } else {
+      if (conn->supports_trusted_stream() && conn->check_flag(connection::flag_t::kServerMode)) {
+        conn->flags_.set(static_cast<size_t>(connection::flag_t::kTrusted), credential_matched);
+      }
       // 注册事件触发
       n.on_register(ep, conn, EN_ATBUS_ERR_SUCCESS);
     }
@@ -1444,12 +1452,14 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_node_register_rsp(node
 
   ATBUS_ERROR_TYPE result_code = static_cast<ATBUS_ERROR_TYPE>(head->result_code());
   endpoint *ep = nullptr;
+  bool credential_matched = false;
 
   do {
     // Check access token
-    bool check_access_token = n.check_access_hash(
+    bool check_access_token = n.check_access_hash_impl(
         reg_data->access_key(),
-        make_access_data_plaintext(reg_data->bus_id(), reg_data->access_key(), reg_data->crypto_handshake()), conn);
+        make_access_data_plaintext(reg_data->bus_id(), reg_data->access_key(), reg_data->crypto_handshake()), conn,
+        &credential_matched);
     if (!check_access_token) {
       result_code = EN_ATBUS_ERR_ACCESS_DENY;
       break;
@@ -1531,6 +1541,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_node_register_rsp(node
   }
 
   // 注册事件触发
+  if (conn->supports_trusted_stream() && conn->check_flag(connection::flag_t::kClientMode)) {
+    conn->flags_.set(static_cast<size_t>(connection::flag_t::kTrusted), credential_matched);
+  }
   n.on_register(ep, conn, static_cast<ATBUS_ERROR_TYPE>(head->result_code()));
 
   if (node::state_t::kConnectingUpstream == n.get_state()) {
