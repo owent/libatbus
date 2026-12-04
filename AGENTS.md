@@ -4,7 +4,7 @@ This is the canonical, self-contained cross-agent guide for this repository. Kee
 `.agents/skills/*/SKILL.md`, keep `CLAUDE.md` as a lightweight bridge, and avoid redundant tool-specific prompt copies.
 This repository manages its own AI agent prompts and skills; it must not depend on a parent or sibling repository guide.
 
-**libatbus** is a high-performance asynchronous, tree-structured message bus with TCP, memory/shared-memory channels,
+**libatbus** is a high-performance asynchronous, tree-structured message bus with TCP, AUDP, memory/shared-memory channels,
 ECDH-based encryption, compression, and topology-aware routing.
 
 - **Repository**: <https://github.com/atframework/libatbus>

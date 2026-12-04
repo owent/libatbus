@@ -24,6 +24,7 @@
 #include "atbus_node.h"  // NOLINT: build/include_subdir
 #include "detail/buffer.h"
 #include "detail/channel_shm.h"
+#include "detail/message_frame.h"
 
 #include "atbus_message_handler.h"  // NOLINT: build/include_subdir
 #include "libatbus_protocol.h"      // NOLINT: build/include_subdir
@@ -117,7 +118,27 @@ static void normalize_address_for_listen_channel(channel::channel_address_t &add
   }
 }
 
+static bool audp_permitted(const std::vector<node::audp_peer_permission> &rules, size_t credential, uint64_t bus_id,
+                           bool incoming, bool command) {
+  return std::any_of(rules.begin(), rules.end(), [&](const auto &rule) {
+    return rule.credential_index == credential && rule.bus_id == bus_id && (incoming ? rule.incoming : rule.outgoing) &&
+           (!command || rule.commands);
+  });
+}
+
 static void normalize_address_for_connect_channel(channel::channel_address_t &address) {
+  if (address.scheme == "audp") {
+    std::string host = address.host;
+    if (host == "0.0.0.0") {
+      host = "127.0.0.1";
+    } else if (host == "::" || host == "[::]") {
+      host = "[::1]";
+    } else if (host.find(':') != std::string::npos && host.front() != '[') {
+      host = "[" + host + "]";
+    }
+    make_address("audp", host, address.port, address);
+    return;
+  }
   if (0 == UTIL_STRFUNC_STRNCASE_CMP("atcp", address.scheme.c_str(), 4) ||
       0 == UTIL_STRFUNC_STRNCASE_CMP("ipv6", address.scheme.c_str(), 4) ||
       0 == UTIL_STRFUNC_STRNCASE_CMP("ipv4", address.scheme.c_str(), 4)) {
@@ -142,6 +163,13 @@ static channel::channel_address_t make_connection_address(gsl::string_view addr,
 }
 }  // namespace
 
+std::string connection::pending_address_key(gsl::string_view addr) {
+  if (addr.size() >= 7 && UTIL_STRFUNC_STRNCASE_CMP("audp://", addr.data(), 7) == 0) {
+    return make_connection_address(addr, false).address;
+  }
+  return std::string{addr};
+}
+
 connection::connection(ctor_guard_t &guard)
     : state_(state_t::kDisconnected),
       address_(make_connection_address(guard.addr, guard.listen_mode)),
@@ -152,7 +180,9 @@ connection::connection(ctor_guard_t &guard)
       owner_(guard.owner),
       binding_(nullptr),
       conn_data_{},
-      conn_context_(connection_context::create(guard.crypto_algorithm, guard.shared_dh_context)),
+      audp_(address_.scheme == "audp" ? std::make_unique<audp_session>() : nullptr),
+      conn_context_(connection_context::create(
+          audp_ ? protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE : guard.crypto_algorithm, guard.shared_dh_context)),
       stat_{} {
 
   flags_.reset();
@@ -161,6 +191,10 @@ connection::connection(ctor_guard_t &guard)
 }
 
 ATBUS_MACRO_API connection::ptr_t connection::create(node *owner, gsl::string_view addr, bool listen_mode) {
+  return create(owner, addr, listen_mode, true);
+}
+
+connection::ptr_t connection::create(node *owner, gsl::string_view addr, bool listen_mode, bool index_address) {
   if (nullptr == owner || addr.empty()) {
     return {};
   }
@@ -181,6 +215,9 @@ ATBUS_MACRO_API connection::ptr_t connection::create(node *owner, gsl::string_vi
 
   if (!owner->add_connection_timer(ret)) {
     return nullptr;
+  }
+  if (index_address && ret->audp_ && !listen_mode) {
+    owner->event_timer_.connecting_list_by_channel[ret->get_address().address] = ret;
   }
   return ret;
 }
@@ -265,6 +302,10 @@ ATBUS_MACRO_API int connection::listen() {
 
   if (address_.scheme.empty() || address_.host.empty()) {
     return EN_ATBUS_ERR_CHANNEL_ADDR_INVALID;
+  }
+
+  if (audp_) {
+    return open_audp(true);
   }
 
   if (0 == UTIL_STRFUNC_STRNCASE_CMP("mem", address_.scheme.c_str(), 3)) {
@@ -406,6 +447,10 @@ ATBUS_MACRO_API int connection::connect() {
     return EN_ATBUS_ERR_CHANNEL_ADDR_INVALID;
   }
 
+  if (audp_) {
+    return open_audp(false);
+  }
+
   if (0 == UTIL_STRFUNC_STRNCASE_CMP("mem", address_.scheme.c_str(), 3)) {
     channel::mem_channel *mem_chann = nullptr;
     intptr_t ad = 0;
@@ -517,6 +562,234 @@ ATBUS_MACRO_API int connection::connect() {
 
     return res;
   }
+}
+
+int connection::open_audp(bool listening) {
+  node &n = *owner_;
+  const auto family = address_.host.find(':') == std::string::npos ? 0u : 1u;
+  auto socket = listening ? nullptr : n.audp_dial_sockets_[family];
+  if (!socket) {
+    const auto &conf = n.get_conf();
+    channel::io_stream_udp_options options;
+    options.crypto_context = ::atfw::util::crypto::dh::shared_context::create();
+    if (!options.crypto_context || options.crypto_context->init("ecdh:x25519") < 0) {
+      return EN_ATBUS_ERR_ALGORITHM_NOT_SUPPORT;
+    }
+    options.access_tokens = conf.access_tokens;
+    options.allocate_message_sequence = [&n] { return n.allocate_message_sequence(); };
+    options.access_token_max_number = conf.access_token_max_number;
+    options.packet_callbacks = conf.audp_packet_callbacks;
+    options.redundancy = conf.audp_redundancy_ratio;
+    options.send_coalesce = conf.audp_send_coalesce;
+    if (conf.message_size > UINT32_MAX - ATBUS_MACRO_MAX_FRAME_HEADER) {
+      return EN_ATBUS_ERR_INVALID_SIZE;
+    }
+    options.max_block = static_cast<uint32_t>(conf.message_size + ATBUS_MACRO_MAX_FRAME_HEADER);
+    options.max_udp = conf.audp_max_udp;
+    options.supported_modes = conf.audp_supported_modes;
+    options.combined_registration = conf.audp_combined_registration;
+    if (conf.receive_buffer_size) {
+      options.receive_budget_bytes = conf.receive_buffer_size;
+    }
+    options.send_queue_bytes = conf.send_buffer_size;
+    options.prepare_registration = [&n](protocol::register_data &reg) {
+      message_handler::prepare_registration(n, reg);
+    };
+    auto permissions = conf.audp_permissions;
+    options.authorize = [permissions](size_t key, bool incoming, const protocol::register_data &reg) {
+      return audp_permitted(permissions, key, reg.bus_id(), incoming, false);
+    };
+
+    channel::io_stream_udp_events events;
+    events.on_ready = [&n, tokens = options.access_tokens, permissions](
+                          const channel::io_stream_udp_connection_ptr &udp, const protocol::register_data &reg) {
+      channel::io_stream_udp_connection_info info;
+      if (channel::io_stream_udp_get_connection_info(udp, info) != EN_ATBUS_ERR_SUCCESS ||
+          info.credential_index >= tokens.size()) {
+        channel::io_stream_udp_disconnect(udp);
+        return;
+      }
+      ptr_t conn;
+      if (info.outgoing) {
+        auto iter = n.audp_connections_.find(udp.get());
+        if (iter != n.audp_connections_.end()) {
+          conn = iter->second;
+        }
+      } else {
+        conn = create(&n, info.peer_address.address, false, false);
+        if (conn) {
+          conn->audp_->handle = udp;
+          conn->conn_data_.free_fn = close_audp;
+          conn->conn_data_.push_fn = push_audp;
+          conn->flags_.set(static_cast<size_t>(flag_t::kRegFd));
+          conn->flags_.set(static_cast<size_t>(flag_t::kServerMode));
+          conn->set_status(state_t::kHandshaking);
+          n.audp_connections_.emplace(udp.get(), conn);
+        }
+      }
+      if (!conn) {
+        channel::io_stream_udp_disconnect(udp);
+        return;
+      }
+      conn->audp_->peer_id = reg.bus_id();
+      conn->audp_->credential = tokens[info.credential_index];
+      // Repeated entries for the same secret must agree on command permission.
+      conn->audp_->commands_allowed = true;
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == conn->audp_->credential &&
+            !audp_permitted(permissions, i, reg.bus_id(), !info.outgoing, true)) {
+          conn->audp_->commands_allowed = false;
+          break;
+        }
+      }
+      n.on_new_connection(conn.get());
+      if (conn->is_running() && message_handler::commit_audp_registration(n, *conn, reg) != EN_ATBUS_ERR_SUCCESS) {
+        conn->reset();
+      }
+    };
+    events.on_receive = [&n](const channel::io_stream_udp_connection_ptr &udp, gsl::span<const unsigned char> block) {
+      auto iter = n.audp_connections_.find(udp.get());
+      if (iter == n.audp_connections_.end()) {
+        return;
+      }
+      auto conn = iter->second;
+      ::ATBUS_MACRO_PROTOBUF_NAMESPACE_ID::ArenaOptions arena;
+      arena.initial_block_size = ATBUS_MACRO_RESERVED_SIZE;
+      message m{arena};
+      if (conn->is_connected() && unpack(*conn, m, block)) {
+        ++conn->stat_.pull_times;
+        conn->stat_.pull_size += block.size();
+        n.on_receive_message(conn.get(), std::move(m), 0, EN_ATBUS_ERR_SUCCESS);
+      }
+    };
+    events.on_disconnect = [&n](const channel::io_stream_udp_connection_ptr &udp, ATBUS_ERROR_TYPE reason) {
+      auto iter = n.audp_connections_.find(udp.get());
+      if (iter != n.audp_connections_.end()) {
+        auto conn = iter->second;
+        // A persistent outbound session starts fresh after key exhaustion. Pending command sequences stay on the old
+        // CID.
+        bool renew = reason == EN_ATBUS_ERR_CRYPTO_HANDSHAKE_SEQUENCE_EXPIRED && n.get_id() != 0 &&
+                     conn->is_connected() && conn->check_flag(flag_t::kClientMode);
+        auto dial = conn->audp_->options;
+        dial.expected_bus_id = conn->audp_->peer_id;
+        n.audp_connections_.erase(iter);
+        conn->audp_->handle.reset();
+        conn->flags_.set(static_cast<size_t>(flag_t::kPeerClosed));
+        conn->reset();
+        if (renew && !n.check_flag(node::flag_t::kShutdown) && !n.check_flag(node::flag_t::kResetting)) {
+          ptr_t replacement;
+          n.connect_audp(conn->get_origin_address(), dial, replacement);
+        }
+      }
+    };
+    channel::channel_address_t local = address_;
+    if (!listening) {
+      channel::make_address("audp", family ? "::" : "0.0.0.0", 0, local);
+    }
+    auto result = channel::io_stream_udp_bind(n.get_iostream_channel(), local, options, events, socket);
+    if (result != EN_ATBUS_ERR_SUCCESS) {
+      return result;
+    }
+    if (!listening) {
+      n.audp_dial_sockets_[family] = socket;
+    }
+  }
+
+  if (listening) {
+    auto result = channel::io_stream_udp_listen(socket);
+    if (result != EN_ATBUS_ERR_SUCCESS) {
+      channel::io_stream_udp_close(socket);
+      return result;
+    }
+    audp_->listener = socket;
+    if (!n.audp_dial_sockets_[family]) {
+      n.audp_dial_sockets_[family] = socket;
+    }
+    flags_.set(static_cast<size_t>(flag_t::kListenFd));
+    conn_data_.free_fn = close_audp;
+    set_status(state_t::kConnected);
+    if (address_.port == 0) {
+      channel::io_stream_udp_get_local_address(socket, address_);
+    }
+    return EN_ATBUS_ERR_SUCCESS;
+  }
+
+  auto result = channel::io_stream_udp_connect(socket, address_, audp_->options, audp_->handle);
+  if (result == EN_ATBUS_ERR_SUCCESS) {
+    n.audp_connections_.emplace(audp_->handle.get(), watch());
+    flags_.set(static_cast<size_t>(flag_t::kRegFd));
+    flags_.set(static_cast<size_t>(flag_t::kClientMode));
+    conn_data_.free_fn = close_audp;
+    conn_data_.push_fn = push_audp;
+    set_status(state_t::kHandshaking);
+  }
+  return result;
+}
+
+bool connection::verify_audp_command(const protocol::custom_command_data &body) const {
+  const auto &key = body.access_key();
+  if (body.from() != audp_->peer_id || key.algorithm() != protocol::ATBUS_ACCESS_DATA_ALGORITHM_HMAC_SHA256 ||
+      static_cast<size_t>(key.signature_size()) > owner_->get_conf().access_token_max_number) {
+    return false;
+  }
+  auto expected = message_handler::calculate_access_data_signature(
+      key, gsl::make_span(audp_->credential), message_handler::make_access_data_plaintext(body.from(), key, body));
+  if (expected.size() != 32) {
+    return false;
+  }
+  for (const auto &sig : key.signature()) {
+    if (sig.size() == expected.size()) {
+      unsigned diff = 0;
+      for (size_t i = 0; i < sig.size(); ++i) {
+        diff |= static_cast<unsigned char>(sig[i] ^ expected[i]);
+      }
+      if (diff == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ATBUS_ERROR_TYPE connection::close_audp(node &n, connection &conn) {
+  auto &session = *conn.audp_;
+  session.pending_commands.clear();
+  if (session.handle) {
+    auto handle = std::move(session.handle);
+    n.audp_connections_.erase(handle.get());
+    return channel::io_stream_udp_disconnect(handle);
+  }
+  if (session.listener) {
+    auto socket = std::move(session.listener);
+    for (auto &shared : n.audp_dial_sockets_) {
+      if (shared == socket) {
+        shared.reset();
+      }
+    }
+    return channel::io_stream_udp_close(socket);
+  }
+  return EN_ATBUS_ERR_SUCCESS;
+}
+
+ATBUS_ERROR_TYPE connection::push_audp(connection &conn, const void *buffer, size_t size) {
+  auto result =
+      conn.is_connected() ? channel::io_stream_udp_send(conn.audp_->handle, buffer, size) : EN_ATBUS_ERR_NOT_READY;
+  if (result == EN_ATBUS_ERR_SUCCESS) {
+    ++conn.stat_.push_success_times;
+    conn.stat_.push_success_size += size;
+  } else {
+    ++conn.stat_.push_failed_times;
+    conn.stat_.push_failed_size += size;
+  }
+  return result;
+}
+
+ATBUS_MACRO_API bool connection::has_pending_audp_send() const {
+  return audp_ && audp_->handle && channel::io_stream_udp_has_pending_send(audp_->handle);
+}
+
+ATBUS_MACRO_API int32_t connection::get_last_audp_command_result() const noexcept {
+  return audp_ ? audp_->last_command_result : 0;
 }
 
 ATBUS_MACRO_API int connection::disconnect() {
@@ -1028,6 +1301,25 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection::ios_push_fn(connection &conn, const
 }
 
 ATBUS_MACRO_API bool connection::unpack(connection &conn, message &m, gsl::span<const unsigned char> in) {
+  if (conn.audp_) {
+    gsl::span<const unsigned char> bytes;
+    size_t prefix = detail::split_message_head(in, ATBUS_MACRO_MAX_FRAME_HEADER, bytes);
+    protocol::message_head head;
+    if (!prefix || !head.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())) || head.has_audp() ||
+        head.has_crypto() || head.source_bus_id() != conn.audp_->peer_id || head.body_size() == 0 ||
+        head.body_size() > conn.owner_->get_conf().message_size + ATBUS_MACRO_MAX_FRAME_HEADER) {
+      return false;
+    }
+    if (head.has_compression()) {
+      if (head.compression().type() == protocol::ATBUS_COMPRESSION_ALGORITHM_NONE ||
+          head.compression().type() != conn.get_connection_context().get_compression_select_algorithm() ||
+          head.compression().original_size() != in.size() - prefix) {
+        return false;
+      }
+    } else if (head.body_size() != in.size() - prefix) {
+      return false;
+    }
+  }
   // unpack
   int res = message_handler::unpack_message(conn.get_connection_context(), m, in, conn.owner_->get_conf().message_size);
   if (res != EN_ATBUS_ERR_SUCCESS) {
@@ -1046,6 +1338,18 @@ ATBUS_MACRO_API bool connection::unpack(connection &conn, message &m, gsl::span<
     return false;
   }
 
+  if (conn.audp_) {
+    auto type = m.get_body_type();
+    bool command = type == message_body_type::kCustomCommandReq || type == message_body_type::kCustomCommandRsp;
+    if (type == message_body_type::kNodeRegisterReq || type == message_body_type::kNodeRegisterRsp ||
+        type == message_body_type::kHandshakeConfirm || type == message_body_type::kAudpPacketData ||
+        (type == message_body_type::kNodePingReq && m.get_body()->node_ping_req().has_crypto_handshake()) ||
+        (type == message_body_type::kNodePongRsp && m.get_body()->node_pong_rsp().has_crypto_handshake()) ||
+        (!command && (conn.audp_->peer_id == 0 || conn.owner_->get_id() == 0)) ||
+        (command && m.get_head()->sequence() == 0)) {
+      return false;
+    }
+  }
   if (nullptr != conn.binding_ && 0 != conn.binding_->get_id()) {
     m.mutable_head().set_source_bus_id(conn.binding_->get_id());
   }

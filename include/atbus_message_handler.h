@@ -68,6 +68,9 @@ struct message_handler {
 
   static ATBUS_MACRO_API ATBUS_ERROR_TYPE send_handshake_confirm(node &n, connection &conn, uint64_t sequence);
 
+  static ATBUS_ERROR_TYPE prepare_registration(node &n, protocol::register_data &body);
+  static ATBUS_ERROR_TYPE commit_audp_registration(node &n, connection &conn, const protocol::register_data &body);
+
   static ATBUS_MACRO_API ATBUS_ERROR_TYPE send_register(int32_t msg_id, node &n, connection &conn, int32_t ret_code,
                                                         uint64_t seq);
 

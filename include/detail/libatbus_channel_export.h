@@ -24,6 +24,7 @@
 #  include "detail/libatbus_adapter_libuv.h"
 
 #  include "detail/libatbus_channel_types.h"
+#  include "detail/libatbus_channel_io_stream_udp.h"
 
 ATBUS_MACRO_NAMESPACE_BEGIN
 namespace channel {

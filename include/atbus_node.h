@@ -124,7 +124,7 @@ class node final : public atfw::util::design_pattern::noncopyable {
       }
     }
 
-    ATFW_UTIL_FORCEINLINE constexpr ~send_data_options_t() {}
+    ATFW_UTIL_FORCEINLINE ATFW_UTIL_ATTRIBUTE_CXX20_CONSTEXPR ~send_data_options_t() {}
 
     ATFW_UTIL_FORCEINLINE constexpr send_data_options_t(const send_data_options_t &other)
         : flags(other.flags), sequence(other.sequence) {}
@@ -155,7 +155,7 @@ class node final : public atfw::util::design_pattern::noncopyable {
     gsl::span<const bus_id_t> blacklist;
 
     ATFW_UTIL_FORCEINLINE constexpr get_peer_options_t() : flags(0) {}
-    ATFW_UTIL_FORCEINLINE constexpr ~get_peer_options_t() {}
+    ATFW_UTIL_FORCEINLINE ATFW_UTIL_ATTRIBUTE_CXX20_CONSTEXPR ~get_peer_options_t() {}
 
     ATFW_UTIL_FORCEINLINE constexpr get_peer_options_t(std::initializer_list<option_type> flag_list) noexcept
         : flags(0) {
@@ -205,6 +205,14 @@ class node final : public atfw::util::design_pattern::noncopyable {
 
   using gateway_t = channel::gateway_t;
 
+  struct audp_peer_permission {
+    size_t credential_index = 0;
+    uint64_t bus_id = 0;
+    bool incoming = false;
+    bool outgoing = false;
+    bool commands = false;
+  };
+
   struct conf_t {
     adapter::loop_t *ev_loop;
     std::bitset<static_cast<size_t>(conf_flag_t::kMax)> flags;    /** 开关配置 **/
@@ -231,6 +239,15 @@ class node final : public atfw::util::design_pattern::noncopyable {
     size_t access_token_max_number;               /** 最大access token数量，请不要设置的太大，验证次数最大可能是N^2 **/
     std::vector<std::vector<unsigned char>> access_tokens; /** access token列表 **/
     bool overwrite_listen_path;                            /** 是否覆盖已存在的listen path(unix/pipe socket) **/
+
+    // Each entry grants one credential a peer identity and connection direction.
+    std::vector<audp_peer_permission> audp_permissions;
+    channel::io_stream_udp_packet_callbacks audp_packet_callbacks;
+    uint32_t audp_max_udp = 0;  // Zero uses the 1500-byte IP MTU budget for this address family.
+    uint32_t audp_supported_modes = 0x0f;
+    bool audp_combined_registration = false;
+    bool audp_send_coalesce = true;
+    double audp_redundancy_ratio = 0.125;
 
     // ===== 加密算法配置 =====
     protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE crypto_key_exchange_type;
@@ -419,6 +436,10 @@ class node final : public atfw::util::design_pattern::noncopyable {
    * @return 0或错误码
    */
   ATBUS_MACRO_API int connect(gsl::string_view addr);
+  // Always dial a new logical connection, including when the address already has a pending dial.
+  ATBUS_MACRO_API int connect_audp(gsl::string_view addr, const channel::io_stream_udp_connect_options &options,
+                                   connection::ptr_t &out);
+  ATBUS_MACRO_API bool has_pending_audp_send() const;
 
   /**
    * @brief 连接到目标地址
@@ -480,6 +501,8 @@ class node final : public atfw::util::design_pattern::noncopyable {
    * @return 0或错误码
    */
   ATBUS_MACRO_API int send_custom_command(bus_id_t tid, gsl::span<gsl::span<const unsigned char>> args);
+  ATBUS_MACRO_API int send_custom_command(connection &conn, gsl::span<gsl::span<const unsigned char>> args,
+                                          send_data_options_t &options);
 
   /**
    * @brief 发送自定义命令消息
@@ -870,7 +893,9 @@ class node final : public atfw::util::design_pattern::noncopyable {
   ATBUS_ERROR_TYPE send_message_impl(bus_id_t tid, message_builder_ref_t mb, endpoint::get_connection_fn_t fn,
                                      endpoint **ep_out, connection **conn_out, const send_data_options_t &options,
                                      bool local_command);
-  void sign_custom_command(protocol::custom_command_data &body);
+  void sign_custom_command(protocol::custom_command_data &body, const connection *conn = nullptr);
+  int send_custom_command_impl(bus_id_t tid, connection *direct, gsl::span<gsl::span<const unsigned char>> args,
+                               send_data_options_t &options);
 
  public:
   ATBUS_MACRO_API void stat_add_dispatch_times();
@@ -908,6 +933,8 @@ class node final : public atfw::util::design_pattern::noncopyable {
   adapter::loop_t *ev_loop_;
   std::unique_ptr<channel::io_stream_channel, io_stream_channel_del> iostream_channel_;
   std::unique_ptr<channel::io_stream_conf> iostream_conf_;
+  std::array<channel::io_stream_udp_socket_ptr, 2> audp_dial_sockets_;
+  std::unordered_map<const channel::io_stream_udp_connection *, connection::ptr_t> audp_connections_;
   event_handle_set_t event_message_;
   using self_data_messages_t = std::list<message>;
   using self_command_messages_t = std::list<message>;

@@ -25,6 +25,8 @@
 #include <atbus_message_handler.h>
 
 #include "atbus_test_utils.h"
+#include "detail/audp_delivery_state.h"
+#include "detail/channel_io_stream_udp_internal.h"
 
 #include <stdarg.h>
 
@@ -43,6 +45,15 @@ static void setup_atbus_node_logger(atbus::node &n) {
 
 ATBUS_MACRO_NAMESPACE_BEGIN
 struct node_msg_test_access {
+  static void set_last_message_sequence(node &n, uint64_t value) { n.message_sequence_allocator_.set(value); }
+
+  static const channel::io_stream_udp_connection *audp_transport(node &n, const connection &high_level) {
+    for (const auto &entry : n.audp_connections_) {
+      if (entry.second.get() == &high_level) return entry.first;
+    }
+    return nullptr;
+  }
+
   static ATBUS_ERROR_TYPE send_data_message(node &n, bus_id_t tid, message &m, endpoint **ep_out, connection **conn_out,
                                             const ::atbus::node::send_data_options_t &options) {
     return n.send_data_message(tid, m, ep_out, conn_out, options);
@@ -290,7 +301,8 @@ CASE_TEST(atbus_node_msg, ping_pong) {
     CASE_EXPECT_GT(node1->get_endpoint(node2->get_id())->get_stat_last_pong().time_since_epoch().count(), 0);
     CASE_EXPECT_GT(node1->get_endpoint(upstream->get_id())->get_stat_last_pong().time_since_epoch().count(), 0);
     CASE_EXPECT_GT(upstream->get_endpoint(node1->get_id())->get_stat_last_pong().time_since_epoch().count(), 0);
-    CASE_MSG_INFO() << "Ping delay: " << node2->get_endpoint(node1->get_id())->get_stat_ping_delay() << std::endl;
+    CASE_MSG_INFO() << "Ping delay: " << node2->get_endpoint(node1->get_id())->get_stat_ping_delay().count() << "us"
+                    << std::endl;
   }
 
   unit_test_setup_exit(&ev_loop);
@@ -2345,3 +2357,289 @@ CASE_TEST(atbus_node_msg, crypto_list_available_algorithms) {
 }
 
 #endif  // ATFW_UTIL_MACRO_CRYPTO_CIPHER_ENABLED
+
+CASE_TEST(atbus_node_msg, audp_ipv6_pending_dial) {
+  uv_loop_t loop;
+  CASE_EXPECT_EQ(0, uv_loop_init(&loop));
+  {
+    atbus::node::conf_t conf;
+    conf.ev_loop = &loop;
+    conf.access_tokens.emplace_back(32, 0x47);
+    conf.audp_permissions = {{0, 11, true, false, false}, {0, 12, false, true, false}};
+    auto client = atbus::node::create();
+    auto server = atbus::node::create();
+    CASE_EXPECT_EQ(0, client->init(11, &conf));
+    CASE_EXPECT_EQ(0, server->init(12, &conf));
+    CASE_EXPECT_EQ(0, server->listen("audp://[::]:0"));
+    CASE_EXPECT_FALSE(server->get_listen_list().empty());
+    if (!server->get_listen_list().empty()) {
+      const auto &address = server->get_listen_list().front();
+      std::string port = std::to_string(address.port);
+      CASE_EXPECT_EQ(0, server->start());
+      CASE_EXPECT_EQ(0, client->start());
+      CASE_EXPECT_EQ(0, client->connect(address.address));
+      CASE_EXPECT_EQ(0, client->connect("audp://[::1]:" + port));
+      CASE_EXPECT_EQ(0, client->connect("audp://::1:" + port));
+      CASE_EXPECT_EQ(1u, client->get_connection_timer_size());
+      UNITTEST_WAIT_UNTIL(&loop, client->is_endpoint_available(12) && server->is_endpoint_available(11), 8000, 0) {}
+      CASE_EXPECT_TRUE(client->is_endpoint_available(12));
+      CASE_EXPECT_TRUE(server->is_endpoint_available(11));
+      CASE_EXPECT_EQ(0u, client->get_connection_timer_size());
+    }
+  }
+  CASE_EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+CASE_TEST(atbus_node_msg, audp_command_sessions) {
+  uv_loop_t loop;
+  CASE_EXPECT_EQ(0, uv_loop_init(&loop));
+  {
+    atbus::node::conf_t conf;
+    conf.ev_loop = &loop;
+    conf.message_size = 128 * 1024;
+    conf.access_tokens.emplace_back(32, 0x35);
+    conf.access_tokens.push_back(conf.access_tokens.front());
+    constexpr uint64_t server_id = 0x1234;
+    constexpr uint64_t client_id = 0x1235;
+    conf.audp_permissions = {{0, 0, true, false, true},          {1, 0, true, false, true},
+                             {0, client_id, true, false, true},  {1, client_id, true, false, false},
+                             {0, server_id, false, true, false}, {1, server_id, false, true, false}};
+    auto server = atbus::node::create();
+    auto client = atbus::node::create();
+    auto temporary = atbus::node::create();
+    CASE_EXPECT_EQ(0, server->init(server_id, &conf));
+    CASE_EXPECT_EQ(0, client->init(client_id, &conf));
+    // Leave ordinary peers on their negotiated compressor, and force the temporary command over multiple datagrams.
+    conf.compression_allow_algorithms.clear();
+    CASE_EXPECT_EQ(0, temporary->init(0, &conf));
+    CASE_EXPECT_EQ(0, server->listen("audp://127.0.0.1:0"));
+    CASE_EXPECT_EQ(0, server->start());
+    CASE_EXPECT_EQ(0, client->start());
+    CASE_EXPECT_EQ(0, temporary->start());
+    CASE_EXPECT_FALSE(server->get_listen_list().empty());
+    if (!server->get_listen_list().empty()) {
+      std::string address = server->get_listen_list().front().address;
+      atbus::channel::io_stream_udp_connect_options dial;
+      dial.expected_bus_id = server_id;
+      atbus::connection::ptr_t first, second, command;
+      CASE_EXPECT_EQ(0, client->connect_audp(address, dial, first));
+      CASE_EXPECT_EQ(0, client->connect_audp(address, dial, second));
+      CASE_EXPECT_EQ(0, temporary->connect_audp(address, dial, command));
+      CASE_EXPECT_TRUE(first && second && command);
+      if (first && second && command) {
+        UNITTEST_WAIT_UNTIL(&loop, first->is_connected() && second->is_connected() && command->is_connected(), 8000,
+                            0) {}
+        CASE_EXPECT_TRUE(first->is_connected());
+        CASE_EXPECT_TRUE(second->is_connected());
+        CASE_EXPECT_TRUE(command->is_connected());
+        CASE_EXPECT_TRUE(command->get_binding() == temporary->get_endpoint(server_id));
+        CASE_EXPECT_TRUE(server->get_endpoint(0) == nullptr);
+        first->reset();
+        CASE_EXPECT_TRUE(second->is_connected());
+        CASE_EXPECT_TRUE(client->is_endpoint_available(server_id));
+
+        bool forwarded = false;
+        std::string repetitive(8192, 'x');
+        const auto compressor = second->get_connection_context().get_compression_select_algorithm();
+        server->set_on_forward_request_handle([&](const atbus::node &, const atbus::endpoint *,
+                                                  const atbus::connection *, const atbus::message &m,
+                                                  gsl::span<const unsigned char> bytes) {
+          CASE_EXPECT_EQ(repetitive, std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+          CASE_EXPECT_EQ(compressor, m.get_head()->compression().type());
+          forwarded = true;
+          return 0;
+        });
+        CASE_EXPECT_EQ(
+            0, client->send_data(server_id, 17,
+                                 {reinterpret_cast<const unsigned char *>(repetitive.data()), repetitive.size()}));
+        UNITTEST_WAIT_UNTIL(&loop, forwarded, 8000, 0) {}
+        CASE_EXPECT_TRUE(forwarded);
+        server->set_on_forward_request_handle({});
+
+        std::string payload(96 * 1024, 'z');
+        for (size_t i = 0; i < payload.size(); ++i) {
+          payload[i] = static_cast<char>(i * 37);
+        }
+        gsl::span<const unsigned char> args[] = {
+            {reinterpret_cast<const unsigned char *>(payload.data()), payload.size()}};
+        int requests = 0, replies = 0, denials = 0;
+        atbus::node::send_data_options_t options;
+        server->set_on_custom_command_request_handle(
+            [&](const atbus::node &, const atbus::endpoint *ep, const atbus::connection *conn, atbus::bus_id_t id,
+                gsl::span<gsl::span<const unsigned char>> input, std::list<std::string> &response) {
+              ++requests;
+              CASE_EXPECT_EQ(0u, id);
+              CASE_EXPECT_TRUE(ep == nullptr);
+              CASE_EXPECT_EQ(1u, input.size());
+              if (!input.empty()) {
+                response.emplace_back(reinterpret_cast<const char *>(input[0].data()), input[0].size());
+              }
+              // Neither a valid response to another request nor an unsigned response can complete this one.
+              auto *peer = const_cast<atbus::connection *>(conn);
+              atbus::message_handler::send_custom_command_response(*server, peer, {}, 0, 0, options.sequence + 1, id);
+              ::ATBUS_MACRO_PROTOBUF_NAMESPACE_ID::ArenaOptions arena;
+              atbus::message forged{arena};
+              forged.mutable_head().set_sequence(options.sequence);
+              forged.mutable_head().set_source_bus_id(server_id);
+              forged.mutable_body().mutable_custom_command_rsp()->set_from(server_id);
+              atbus::message_handler::send_message(*server, *peer, forged);
+              return 0;
+            });
+        temporary->set_on_custom_command_response_handle(
+            [&](const atbus::node &, const atbus::endpoint *, const atbus::connection *conn, atbus::bus_id_t id,
+                gsl::span<gsl::span<const unsigned char>> body, uint64_t sequence) {
+              ++replies;
+              CASE_EXPECT_TRUE(conn == command.get());
+              CASE_EXPECT_EQ(server_id, id);
+              CASE_EXPECT_EQ(options.sequence, sequence);
+              CASE_EXPECT_EQ(1u, body.size());
+              if (!body.empty()) {
+                CASE_EXPECT_EQ(payload, std::string(reinterpret_cast<const char *>(body[0].data()), body[0].size()));
+              }
+              return 0;
+            });
+        atbus::node_msg_test_access::set_last_message_sequence(*temporary, UINT64_MAX);
+        CASE_EXPECT_EQ(0, temporary->send_custom_command(*command, gsl::make_span(args), options));
+        CASE_EXPECT_EQ(1U, options.sequence);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_BUFF_LIMIT, temporary->send_custom_command(*command, {}, options));
+        UNITTEST_WAIT_UNTIL(&loop, replies == 1, 8000, 0) {}
+        CASE_EXPECT_EQ(1, requests);
+        CASE_EXPECT_EQ(1, replies);
+
+        client->set_on_custom_command_response_handle([&](const atbus::node &, const atbus::endpoint *,
+                                                          const atbus::connection *conn, atbus::bus_id_t,
+                                                          gsl::span<gsl::span<const unsigned char>>, uint64_t) {
+          ++denials;
+          CASE_EXPECT_EQ(EN_ATBUS_ERR_ACCESS_DENY, conn->get_last_audp_command_result());
+          return 0;
+        });
+        atbus::node::send_data_options_t denied;
+        CASE_EXPECT_EQ(0, client->send_custom_command(*second, gsl::make_span(args), denied));
+        UNITTEST_WAIT_UNTIL(&loop, denials == 1, 8000, 0) {}
+        CASE_EXPECT_EQ(1, denials);
+        CASE_EXPECT_EQ(1, requests);
+
+        // A response over message_size is replaced by one signed, empty length error on the same session.
+        atbus::node::send_data_options_t oversized;
+        int length_errors = 0;
+        server->set_on_custom_command_request_handle(
+            [&](const atbus::node &, const atbus::endpoint *, const atbus::connection *, atbus::bus_id_t,
+                gsl::span<gsl::span<const unsigned char>>, std::list<std::string> &response) {
+              response.emplace_back(conf.message_size + 1, 'x');
+              return 0;
+            });
+        temporary->set_on_custom_command_response_handle(
+            [&](const atbus::node &, const atbus::endpoint *, const atbus::connection *conn, atbus::bus_id_t,
+                gsl::span<gsl::span<const unsigned char>> output, uint64_t seq) {
+              ++length_errors;
+              CASE_EXPECT_TRUE(conn == command.get());
+              CASE_EXPECT_EQ(oversized.sequence, seq);
+              CASE_EXPECT_EQ(EN_ATBUS_ERR_INVALID_SIZE, conn->get_last_audp_command_result());
+              CASE_EXPECT_TRUE(output.empty());
+              return 0;
+            });
+        CASE_EXPECT_EQ(0, temporary->send_custom_command(*command, {}, oversized));
+        UNITTEST_WAIT_UNTIL(&loop, length_errors == 1, 8000, 0) {}
+        CASE_EXPECT_EQ(1, length_errors);
+
+        // Drain an accepted request at the MID limit, then verify the persistent dial negotiates a new CID.
+        const auto *old = atbus::node_msg_test_access::audp_transport(*client, *second);
+        CASE_EXPECT_TRUE(old && old->delivery);
+        if (old && old->delivery) {
+          auto old_cid = old->info.local_cid;
+          atbus::connection::ptr_t replacement;
+          client->set_on_register_handle([&](const atbus::node &, const atbus::endpoint *,
+                                             const atbus::connection *conn, ATBUS_ERROR_TYPE result) {
+            if (result == EN_ATBUS_ERR_SUCCESS) replacement = conn->watch();
+            return 0;
+          });
+          atbus::node::send_data_options_t last;
+          CASE_EXPECT_EQ(0, client->send_custom_command(*second, {}, last));
+          old->delivery->next_mid = uint64_t{atbus::channel::audp::kMaxMid} + 1;
+          UNITTEST_WAIT_UNTIL(&loop, replacement && replacement->is_connected(), 8000, 0) {}
+          CASE_EXPECT_FALSE(second->is_running());
+          CASE_EXPECT_TRUE(replacement && replacement->is_connected());
+          if (replacement) {
+            const auto *fresh = atbus::node_msg_test_access::audp_transport(*client, *replacement);
+            CASE_EXPECT_TRUE(fresh && fresh->info.local_cid != old_cid && fresh->info.peer_bus_id == server_id);
+            CASE_EXPECT_TRUE(fresh && fresh->delivery && fresh->delivery->next_mid == 1);
+          }
+          client->set_on_register_handle({});
+        }
+      }
+    }
+  }
+  CASE_EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+CASE_TEST(atbus_node_msg, audp_command_ack_without_response) {
+  namespace channel = atbus::channel;
+  uv_loop_t loop;
+  CASE_EXPECT_EQ(0, uv_loop_init(&loop));
+  {
+    constexpr uint64_t server_id = 19;
+    atbus::node::conf_t conf;
+    conf.ev_loop = &loop;
+    conf.access_tokens.emplace_back(32, 'T');
+    conf.audp_permissions = {{0, server_id, false, true, false}};
+    auto client = atbus::node::create();
+    CASE_EXPECT_EQ(0, client->init(0, &conf));
+    CASE_EXPECT_EQ(0, client->start());
+
+    // This peer acknowledges reliable blocks but exits before producing an application response.
+    channel::io_stream_udp_options opts;
+    opts.crypto_context = atfw::util::crypto::dh::shared_context::create();
+    CASE_EXPECT_EQ(0, opts.crypto_context->init("ecdh:x25519"));
+    opts.access_tokens = conf.access_tokens;
+    opts.prepare_registration = [](atbus::protocol::register_data &reg) { reg.set_bus_id(server_id); };
+    opts.authorize = [](size_t key, bool incoming, const atbus::protocol::register_data &reg) {
+      return key == 0 && incoming && reg.bus_id() == 0;
+    };
+    opts.idle_s = 1;
+    int requests = 0, replies = 0, disconnects = 0;
+    channel::io_stream_udp_events events;
+    events.on_receive = [&](const channel::io_stream_udp_connection_ptr &, gsl::span<const unsigned char>) {
+      ++requests;
+    };
+    channel::channel_address_t address;
+    channel::make_address("audp", "127.0.0.1", 0, address);
+    channel::io_stream_udp_socket_ptr server;
+    CASE_EXPECT_EQ(0, channel::io_stream_udp_bind(client->get_iostream_channel(), address, opts, events, server));
+    CASE_EXPECT_EQ(0, channel::io_stream_udp_listen(server));
+    CASE_EXPECT_EQ(0, channel::io_stream_udp_get_local_address(server, address));
+    channel::io_stream_udp_connect_options dial;
+    dial.expected_bus_id = server_id;
+    atbus::connection::ptr_t command;
+    CASE_EXPECT_EQ(0, client->connect_audp(address.address, dial, command));
+    if (command) {
+      client->set_on_custom_command_response_handle([&](const atbus::node &, const atbus::endpoint *,
+                                                        const atbus::connection *, atbus::bus_id_t,
+                                                        gsl::span<gsl::span<const unsigned char>>, uint64_t) {
+        ++replies;
+        return 0;
+      });
+      client->set_on_close_connection_handle(
+          [&](const atbus::node &, const atbus::endpoint *, const atbus::connection *c) {
+            if (c == command.get()) ++disconnects;
+            return 0;
+          });
+      UNITTEST_WAIT_UNTIL(&loop, command->is_connected(), 8000, 0) {}
+      atbus::node::send_data_options_t send;
+      CASE_EXPECT_EQ(0, client->send_custom_command(*command, {}, send));
+      UNITTEST_WAIT_UNTIL(&loop, requests == 1 && !command->has_pending_audp_send(), 8000, 0) {}
+      CASE_EXPECT_TRUE(command->is_connected());
+      CASE_EXPECT_FALSE(command->has_pending_audp_send());
+      CASE_EXPECT_EQ(1, requests);
+      CASE_EXPECT_EQ(0, replies);
+      CASE_EXPECT_EQ(0, channel::io_stream_udp_close(server));
+      UNITTEST_WAIT_UNTIL(&loop, !command->is_running(), 4000, 0) {}
+      CASE_EXPECT_EQ(1, disconnects);
+      CASE_EXPECT_EQ(0, replies);
+      client->set_on_close_connection_handle({});
+      client->set_on_custom_command_response_handle({});
+    } else {
+      channel::io_stream_udp_close(server);
+    }
+  }
+  CASE_EXPECT_EQ(0, uv_loop_close(&loop));
+}

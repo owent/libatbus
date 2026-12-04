@@ -478,7 +478,8 @@ CASE_TEST(atbus_connection_context, get_handshake_start_time_initial) {
   CASE_EXPECT_NE(nullptr, ctx.get());
   // Initial handshake time should be epoch (0)
   auto handshake_time = ctx->get_handshake_start_time();
-  CASE_EXPECT_EQ(std::chrono::system_clock::from_time_t(0), handshake_time);
+  CASE_EXPECT_EQ(std::chrono::system_clock::from_time_t(0).time_since_epoch().count(),
+                 handshake_time.time_since_epoch().count());
 }
 
 // Test get_crypto_select_kdf_type default value
@@ -632,7 +633,8 @@ CASE_TEST(atbus_connection_context, handshake_generate_self_key_no_encryption) {
   int result = ctx->handshake_generate_self_key(0);
   CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, result);
   // Handshake time should still be epoch since no actual key exchange
-  CASE_EXPECT_EQ(std::chrono::system_clock::from_time_t(0), ctx->get_handshake_start_time());
+  CASE_EXPECT_EQ(std::chrono::system_clock::from_time_t(0).time_since_epoch().count(),
+                 ctx->get_handshake_start_time().time_since_epoch().count());
 }
 
 // Test handshake_generate_self_key with encryption enabled
@@ -658,8 +660,10 @@ CASE_TEST(atbus_connection_context, handshake_generate_self_key_with_encryption)
 
   // Handshake time should be set to current time
   auto handshake_time = ctx->get_handshake_start_time();
-  CASE_EXPECT_GE(handshake_time, before_handshake - std::chrono::seconds(1));
-  CASE_EXPECT_LE(handshake_time, after_handshake + std::chrono::seconds(1));
+  CASE_EXPECT_GE(handshake_time.time_since_epoch().count(),
+                 (before_handshake - std::chrono::seconds(1)).time_since_epoch().count());
+  CASE_EXPECT_LE(handshake_time.time_since_epoch().count(),
+                 (after_handshake + std::chrono::seconds(1)).time_since_epoch().count());
 }
 
 // Test handshake_generate_self_key with peer sequence id

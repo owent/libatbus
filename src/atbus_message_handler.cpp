@@ -139,6 +139,7 @@ static std::unordered_set<std::string> &get_supported_channel_schemes() {
     schemes.insert("ipv4");
     schemes.insert("ipv6");
     schemes.insert("atcp");
+    schemes.insert("audp");
     schemes.insert("mem");
     schemes.insert("shm");
     schemes.insert("unix");
@@ -382,13 +383,20 @@ ATBUS_MACRO_API std::string message_handler::calculate_access_data_signature(
   std::string ret;
 
   // Must call init() before get_output_length() to properly initialize the context
-  hmac_algo.init(atfw::util::crypto::digest_type_t::kSha256, access_token.data(),
-                 static_cast<size_t>(access_token_len));
+  if (hmac_algo.init(atfw::util::crypto::digest_type_t::kSha256, access_token.data(),
+                     static_cast<size_t>(access_token_len)) != atfw::util::crypto::hmac_error_code_t::kOk) {
+    return {};
+  }
   size_t output_length = hmac_algo.get_output_length();
   ret.resize(output_length);
 
-  hmac_algo.update(reinterpret_cast<const unsigned char *>(plaintext.data()), plaintext.size());
-  hmac_algo.final(reinterpret_cast<unsigned char *>(ret.data()), &output_length);
+  if (hmac_algo.update(reinterpret_cast<const unsigned char *>(plaintext.data()), plaintext.size()) !=
+          atfw::util::crypto::hmac_error_code_t::kOk ||
+      hmac_algo.final(reinterpret_cast<unsigned char *>(ret.data()), &output_length) !=
+          atfw::util::crypto::hmac_error_code_t::kOk ||
+      output_length != 32) {
+    return {};
+  }
 
   return ret;
 }
@@ -467,6 +475,75 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_handshake_confirm(node &n
   return send_message(n, conn, m);
 }
 
+ATBUS_ERROR_TYPE message_handler::prepare_registration(node &n, protocol::register_data &body) {
+  if (n.get_gateway_address().empty()) {
+    body.mutable_channels()->Reserve(static_cast<int>(n.get_listen_list().size()));
+    for (const auto &addr : n.get_listen_list()) {
+      if (addr.address.empty()) {
+        continue;
+      }
+      ::atframework::atbus::protocol::channel_data *chan = body.add_channels();
+      if (chan == nullptr) {
+        continue;
+      }
+
+      n.dump_listen_to_channel_data(addr.address, *chan);
+    }
+  } else {
+    body.mutable_channels()->Reserve(static_cast<int>(n.get_gateway_address().size()));
+    for (const auto &gw : n.get_gateway_address()) {
+      if (gw.address.empty()) {
+        continue;
+      }
+      ::atframework::atbus::protocol::channel_data *chan = body.add_channels();
+      if (chan == nullptr) {
+        continue;
+      }
+
+      node::dump_gateway_to_channel_data(gw, *chan);
+    }
+  }
+
+  body.set_bus_id(n.get_id());
+  body.set_pid(n.get_self_pid());
+  body.set_hostname(n.get_self_hostname());
+
+  // 上报部署集群标识，对端用它们判定本端通告地址的可达性
+  body.set_scope(n.get_conf().scope);
+  body.set_namespace_name(n.get_conf().namespace_name);
+  for (const auto &label_kv : n.get_conf().node_labels) {
+    (*body.mutable_labels())[label_kv.first] = label_kv.second;
+  }
+
+  const endpoint *self_ep = n.get_self_endpoint();
+  if (nullptr == self_ep) {
+    ATBUS_FUNC_NODE_ERROR(n, self_ep, nullptr, 0, EN_ATBUS_ERR_NOT_INITED, "node not inited");
+    return EN_ATBUS_ERR_NOT_INITED;
+  }
+
+  body.set_flags(self_ep->get_flags());
+
+  // C++实现同时支持双工和单工通道
+  body.mutable_supported_channel_schema()->Reserve(static_cast<int>(get_supported_channel_schemes().size()));
+  for (const auto &scheme : get_supported_channel_schemes()) {
+    if (scheme != "audp" || (!n.get_conf().audp_permissions.empty() && !n.get_conf().access_tokens.empty())) {
+      body.add_supported_channel_schema(scheme);
+    }
+  }
+
+  body.set_hash_code(n.get_hash_code());
+
+  // 打包本地支持的加密算法信息,需要配置允许+本地实现接入
+  for (const auto &algo : n.get_conf().compression_allow_algorithms) {
+    if (!connection_context::is_compression_algorithm_supported(algo)) {
+      continue;
+    }
+    body.add_supported_compression_algorithm(algo);
+  }
+
+  return EN_ATBUS_ERR_SUCCESS;
+}
+
 ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_register(int32_t msg_id, node &n, connection &conn,
                                                                 int32_t ret_code, uint64_t msg_seq) {
   if (msg_id != ::atframework::atbus::protocol::message_body::kNodeRegisterReq &&
@@ -497,67 +574,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_register(int32_t msg_id, 
   head.set_sequence(msg_seq);
   head.set_source_bus_id(self_id);
 
-  if (n.get_gateway_address().empty()) {
-    body->mutable_channels()->Reserve(static_cast<int>(n.get_listen_list().size()));
-    for (const auto &addr : n.get_listen_list()) {
-      if (addr.address.empty()) {
-        continue;
-      }
-      ::atframework::atbus::protocol::channel_data *chan = body->add_channels();
-      if (chan == nullptr) {
-        continue;
-      }
-
-      n.dump_listen_to_channel_data(addr.address, *chan);
-    }
-  } else {
-    body->mutable_channels()->Reserve(static_cast<int>(n.get_gateway_address().size()));
-    for (const auto &gw : n.get_gateway_address()) {
-      if (gw.address.empty()) {
-        continue;
-      }
-      ::atframework::atbus::protocol::channel_data *chan = body->add_channels();
-      if (chan == nullptr) {
-        continue;
-      }
-
-      node::dump_gateway_to_channel_data(gw, *chan);
-    }
-  }
-
-  body->set_bus_id(n.get_id());
-  body->set_pid(n.get_self_pid());
-  body->set_hostname(n.get_self_hostname());
-
-  // 上报部署集群标识，对端用它们判定本端通告地址的可达性
-  body->set_scope(n.get_conf().scope);
-  body->set_namespace_name(n.get_conf().namespace_name);
-  for (const auto &label_kv : n.get_conf().node_labels) {
-    (*body->mutable_labels())[label_kv.first] = label_kv.second;
-  }
-
-  const endpoint *self_ep = n.get_self_endpoint();
-  if (nullptr == self_ep) {
-    ATBUS_FUNC_NODE_ERROR(n, self_ep, nullptr, 0, EN_ATBUS_ERR_NOT_INITED, "node not inited");
-    return EN_ATBUS_ERR_NOT_INITED;
-  }
-
-  body->set_flags(self_ep->get_flags());
-
-  // C++实现同时支持双工和单工通道
-  body->mutable_supported_channel_schema()->Reserve(static_cast<int>(get_supported_channel_schemes().size()));
-  for (const auto &scheme : get_supported_channel_schemes()) {
-    body->add_supported_channel_schema(scheme);
-  }
-
-  body->set_hash_code(n.get_hash_code());
-
-  // 打包本地支持的加密算法信息,需要配置允许+本地实现接入
-  for (const auto &algo : n.get_conf().compression_allow_algorithms) {
-    if (!connection_context::is_compression_algorithm_supported(algo)) {
-      continue;
-    }
-    body->add_supported_compression_algorithm(algo);
+  auto prepared = prepare_registration(n, *body);
+  if (prepared != EN_ATBUS_ERR_SUCCESS) {
+    return prepared;
   }
 
   // 客户端创建己方密钥对，发给对方协商
@@ -675,7 +694,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_custom_command_response(n
     cmd_data->set_arg(*iter);
   }
 
-  if (conn == nullptr || !conn->check_flag(connection::flag_t::kTrusted)) {
+  if (conn != nullptr && conn->audp_) {
+    n.sign_custom_command(*body, conn);
+  } else if (conn == nullptr || !conn->check_flag(connection::flag_t::kTrusted)) {
     generate_access_data(*body->mutable_access_key(), n.get_id(), static_cast<uint64_t>(n.random_engine_.random()),
                          static_cast<uint64_t>(n.random_engine_.random()), gsl::make_span(n.get_conf().access_tokens),
                          *body);
@@ -715,6 +736,17 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::send_message(node &n, connecti
                         head.version(), _get_body_type_name(m.get_body_type()), head.type(), head.sequence(),
                         head.result_code(), used_size);
 
+  if (conn.audp_ && m.get_body_type() == message_body_type::kCustomCommandReq) {
+    auto &pending = conn.audp_->pending_commands;
+    if (head.sequence() == 0 || pending.size() >= 4096 || !pending.insert(head.sequence()).second) {
+      return EN_ATBUS_ERR_BUFF_LIMIT;
+    }
+    auto result = conn.push(success_data->used_span());
+    if (result != EN_ATBUS_ERR_SUCCESS) {
+      pending.erase(head.sequence());
+    }
+    return result;
+  }
   return conn.push(success_data->used_span());
 }
 
@@ -934,9 +966,14 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_custom_command_req(nod
   }
 
   // Check access token
-  if (!m.is_trusted() &&
-      !n.check_access_hash(cmd_data->access_key(),
-                           make_access_data_plaintext(cmd_data->from(), cmd_data->access_key(), *cmd_data), conn)) {
+  const bool allowed =
+      conn != nullptr && conn->audp_
+          ? conn->audp_->commands_allowed && conn->verify_audp_command(*cmd_data)
+          : m.is_trusted() ||
+                n.check_access_hash(cmd_data->access_key(),
+                                    make_access_data_plaintext(cmd_data->from(), cmd_data->access_key(), *cmd_data),
+                                    conn);
+  if (!allowed) {
     std::list<std::string> rsp_data;
     rsp_data.emplace_back("Access Deny - Invalid Token");
     ATBUS_FUNC_NODE_ERROR(n, _get_binding(conn), conn, 0, EN_ATBUS_ERR_ACCESS_DENY,
@@ -957,7 +994,12 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_custom_command_req(nod
   // shm & mem ignore response from other node
   if ((nullptr != conn && conn->is_running() && conn->check_flag(connection::flag_t::kRegFd)) ||
       n.get_id() == cmd_data->from()) {
-    ret = send_custom_command_response(n, conn, rsp_data, head->type(), 0, head->sequence(), cmd_data->from());
+    ret = send_custom_command_response(n, conn, rsp_data, head->type(), conn && conn->audp_ ? ret : 0, head->sequence(),
+                                       cmd_data->from());
+    if (conn && conn->audp_ && ret == EN_ATBUS_ERR_INVALID_SIZE) {
+      ret = send_custom_command_response(n, conn, {}, head->type(), EN_ATBUS_ERR_INVALID_SIZE, head->sequence(),
+                                         cmd_data->from());
+    }
   }
 
   return ret;
@@ -1003,6 +1045,12 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_custom_command_rsp(nod
     cmd_args.emplace_back(reinterpret_cast<const unsigned char *>(arg.arg().data()), arg.arg().size());
   }
 
+  if (conn && conn->audp_) {
+    if (!conn->verify_audp_command(*cmd_data) || conn->audp_->pending_commands.erase(head->sequence()) == 0) {
+      return EN_ATBUS_ERR_ACCESS_DENY;
+    }
+    conn->audp_->last_command_result = head->result_code();
+  }
   return n.on_custom_command_response(_get_binding(conn), conn, cmd_data->from(), cmd_args, head->sequence());
 }
 
@@ -1285,7 +1333,7 @@ static ATBUS_ERROR_TYPE accept_node_registration(node &n, connection &conn, endp
   accept_node_registration_step_update_endpoint(n, conn, *ep, reg_data);
 
   // 如果已经有数据通道了，就不需要再创建了
-  if (ep->get_data_connection_count(false) > 0) {
+  if (conn.get_address().scheme == "audp" || ep->get_data_connection_count(false) > 0) {
     return ret;
   }
 
@@ -1293,6 +1341,42 @@ static ATBUS_ERROR_TYPE accept_node_registration(node &n, connection &conn, endp
   return ret;
 }
 }  // namespace
+
+ATBUS_ERROR_TYPE message_handler::commit_audp_registration(node &n, connection &conn,
+                                                           const protocol::register_data &reg) {
+  const bool upstream = conn.check_flag(connection::flag_t::kClientMode) && n.get_id() && reg.bus_id() &&
+                        (conn.get_address().address == n.get_conf().upstream_address ||
+                         conn.get_origin_address() == n.get_conf().upstream_address);
+  const auto *existing = n.get_endpoint(reg.bus_id());
+  if (reg.bus_id() != 0 && (reg.bus_id() == n.get_id() || (existing && (existing->get_pid() != reg.pid() ||
+                                                                        existing->get_hostname() != reg.hostname())))) {
+    return EN_ATBUS_ERR_ATNODE_ID_CONFLICT;
+  }
+  std::vector<protocol::ATBUS_COMPRESSION_ALGORITHM_TYPE> common;
+  for (auto alg : n.get_conf().compression_allow_algorithms) {
+    if (std::find(reg.supported_compression_algorithm().begin(), reg.supported_compression_algorithm().end(), alg) !=
+        reg.supported_compression_algorithm().end()) {
+      common.push_back(alg);
+    }
+  }
+  conn.get_connection_context().update_compression_algorithm(gsl::make_span(common));
+  if (upstream) {
+    n.set_topology_upstream(reg.bus_id());
+  }
+  ::ATBUS_MACRO_PROTOBUF_NAMESPACE_ID::ArenaOptions arena;
+  message m{arena};
+  endpoint *ep = nullptr;
+  auto result = accept_node_registration(n, conn, ep, m, reg, upstream);
+  if (result == EN_ATBUS_ERR_SUCCESS) {
+    conn.set_status(connection::state_t::kConnected);
+  }
+  n.on_register(ep, &conn, result);
+  if (result == EN_ATBUS_ERR_SUCCESS && upstream && n.get_state() == node::state_t::kConnectingUpstream) {
+    n.on_upstream_register_done();
+    n.on_actived();
+  }
+  return result;
+}
 
 ATBUS_MACRO_API ATBUS_ERROR_TYPE message_handler::on_recv_node_register_req(node &n, connection *conn, message &&m,
                                                                             int /*status*/,

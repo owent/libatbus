@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 
 #include "common/string_oprs.h"
@@ -19,7 +20,7 @@ ATBUS_MACRO_API bool make_address(gsl::string_view in, channel_address_t &addr) 
   addr.address = std::string(in);
 
   // 获取协议
-  size_t scheme_end = addr.address.find_first_of("://");
+  size_t scheme_end = addr.address.find("://");
   if (std::string::npos == scheme_end) {
     return false;
   }
@@ -30,7 +31,16 @@ ATBUS_MACRO_API bool make_address(gsl::string_view in, channel_address_t &addr) 
   size_t port_end = addr.address.find_last_of(':');
   addr.port = 0;
   if (std::string::npos != port_end && port_end >= scheme_end + 3) {
-    UTIL_STRFUNC_SSCANF(addr.address.c_str() + port_end + 1, "%d", &addr.port);
+    if (addr.scheme == "audp") {
+      const char *end = addr.address.data() + addr.address.size();
+      auto port = std::from_chars(addr.address.data() + port_end + 1, end, addr.port);
+      if (port.ec != std::errc{} || port.ptr != end || addr.port < 0 || addr.port > UINT16_MAX) {
+        addr = {};
+        return false;
+      }
+    } else {
+      UTIL_STRFUNC_SSCANF(addr.address.c_str() + port_end + 1, "%d", &addr.port);
+    }
   }
 
   // 截取域名
@@ -104,7 +114,8 @@ ATBUS_MACRO_API bool is_local_host_address(gsl::string_view in) {
   }
 
   if (in.size() >= 10 &&
-      (0 == UTIL_STRFUNC_STRNCASE_CMP("atcp:", in.data(), 5) ||  // NOLINT(bugprone-suspicious-stringview-data-usage)
+      (0 == UTIL_STRFUNC_STRNCASE_CMP("audp:", in.data(), 5) ||
+       0 == UTIL_STRFUNC_STRNCASE_CMP("atcp:", in.data(), 5) ||  // NOLINT(bugprone-suspicious-stringview-data-usage)
        0 == UTIL_STRFUNC_STRNCASE_CMP("ipv6:", in.data(), 5) ||  // NOLINT(bugprone-suspicious-stringview-data-usage)
        0 == UTIL_STRFUNC_STRNCASE_CMP("ipv4:", in.data(), 5)     // NOLINT(bugprone-suspicious-stringview-data-usage)
        )) {
@@ -113,6 +124,9 @@ ATBUS_MACRO_API bool is_local_host_address(gsl::string_view in) {
         0 == UTIL_STRFUNC_STRNCASE_CMP(  // NOLINT(bugprone-suspicious-stringview-data-usage)
                  "://127.0.0.1", in.data() + 4, 12) &&
         (in.size() == 16 || in[16] == ':')) {
+      return true;
+    }
+    if (in.size() >= 12 && in.substr(4, 8) == "://[::1]" && (in.size() == 12 || in[12] == ':')) {
       return true;
     }
     // Prefix match for "://::1" (host must end at string boundary or ':' port separator)

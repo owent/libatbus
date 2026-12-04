@@ -18,7 +18,10 @@
 #include <bitset>
 #include <chrono>
 #include <ctime>
+#include <unordered_set>
 #include <utility>
+
+#include "detail/libatbus_channel_io_stream_udp.h"
 
 #include "detail/libatbus_channel_export.h"
 #include "detail/libatbus_config.h"
@@ -164,6 +167,9 @@ class connection final : public atfw::util::design_pattern::noncopyable {
    * @brief 是否已连接
    */
   ATBUS_MACRO_API bool is_connected() const;
+  ATBUS_MACRO_API bool has_pending_audp_send() const;
+  // In an AUDP command-response callback this is the authenticated result for that response.
+  ATBUS_MACRO_API int32_t get_last_audp_command_result() const noexcept;
 
   /**
    * @brief 获取关联的端点
@@ -196,7 +202,15 @@ class connection final : public atfw::util::design_pattern::noncopyable {
   ATBUS_MACRO_API connection_context &get_connection_context() noexcept;
 
  private:
+  friend class node;
   friend struct message_handler;
+  static ptr_t create(node *owner, gsl::string_view addr, bool listen_mode, bool index_address);
+  static std::string pending_address_key(gsl::string_view addr);
+  int open_audp(bool listening);
+  bool verify_audp_command(const protocol::custom_command_data &body) const;
+  static ATBUS_ERROR_TYPE close_audp(node &, connection &);
+  static ATBUS_ERROR_TYPE push_audp(connection &, const void *, size_t);
+
   bool supports_trusted_stream() const noexcept;
   ATBUS_MACRO_API void set_status(state_t v);
 #if !defined(_WIN32)
@@ -252,8 +266,8 @@ class connection final : public atfw::util::design_pattern::noncopyable {
 
  private:
   state_t state_;
-  // address_ 会被作为key，一旦创建，不允许修改
-  const channel::channel_address_t address_;
+  // 注册在途拨号时使用此地址作键。监听端口为 0 时，绑定完成后保存实际地址。
+  channel::channel_address_t address_;
   const std::string origin_address_;
 #if !defined(_WIN32)
   int address_lock_;
@@ -304,6 +318,17 @@ class connection final : public atfw::util::design_pattern::noncopyable {
     supports_trusted_stream_fn_t supports_trusted_stream_fn;
   };
   connection_data_t conn_data_;
+  struct audp_session {
+    channel::io_stream_udp_socket_ptr listener;
+    channel::io_stream_udp_connection_ptr handle;
+    channel::io_stream_udp_connect_options options;
+    std::vector<unsigned char> credential;
+    uint64_t peer_id = 0;
+    bool commands_allowed = false;
+    int32_t last_command_result = 0;
+    std::unordered_set<uint64_t> pending_commands;
+  };
+  std::unique_ptr<audp_session> audp_;
   connection_context::ptr_t conn_context_;
   stat_t stat_;
 

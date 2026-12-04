@@ -23,6 +23,11 @@
 class connection_context_test_helper;
 
 ATBUS_MACRO_NAMESPACE_BEGIN
+namespace channel {
+namespace audp {
+struct handshake_state;
+}
+}  // namespace channel
 
 using random_engine_t = atfw::util::random::xoshiro256_starstar;
 
@@ -115,6 +120,9 @@ class ATFW_UTIL_SYMBOL_VISIBLE connection_context final {
 
  private:
   friend class ::connection_context_test_helper;
+  friend struct channel::audp::handshake_state;
+  ATBUS_ERROR_TYPE calculate_peer_secret(const protocol::crypto_handshake_data &peer,
+                                         std::vector<unsigned char> &secret);
   static ATBUS_MACRO_API buffer_result_t pack_message_origin(message &m) noexcept;
 
   ATBUS_MACRO_API buffer_result_t pack_message_with(message &m,

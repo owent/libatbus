@@ -2,6 +2,7 @@
 
 #include <common/string_oprs.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -205,6 +206,18 @@ ATBUS_MACRO_API bool endpoint::remove_connection(connection *conn) {
   }
 
   if (conn == ctrl_conn_.get()) {
+    // A second authenticated UDP session can keep this endpoint available.
+    if (conn->audp_) {
+      auto next = std::find_if(data_conn_.begin(), data_conn_.end(), [](const connection::ptr_t &candidate) {
+        return candidate->audp_ && candidate->is_connected();
+      });
+      if (next != data_conn_.end()) {
+        conn->binding_ = nullptr;
+        ctrl_conn_ = *next;
+        data_conn_.erase(next);
+        return true;
+      }
+    }
     // 控制节点离线则直接下线
     reset();
     return true;
@@ -221,7 +234,7 @@ ATBUS_MACRO_API bool endpoint::remove_connection(connection *conn) {
       // 内存和共享内存通道不会被动下线
       // 如果任意tcp通道被动下线或者存在内存或共享内存通道则无需下线
       // 因为通常来说内存或共享内存通道就是最快的通道
-      if (data_conn_.empty()) {
+      if (data_conn_.empty() && !(ctrl_conn_ && ctrl_conn_->audp_ && ctrl_conn_->is_connected())) {
         reset();
       }
       return true;
@@ -232,6 +245,9 @@ ATBUS_MACRO_API bool endpoint::remove_connection(connection *conn) {
 }
 
 ATBUS_MACRO_API bool endpoint::is_available() const {
+  if (ctrl_conn_ && ctrl_conn_->audp_ && ctrl_conn_->is_connected()) {
+    return true;
+  }
   if (!ctrl_conn_) {
     return false;
   }
@@ -418,7 +434,8 @@ ATBUS_MACRO_API connection *endpoint::get_data_connection(const endpoint *ep, bo
     }
   }
 
-  if (enable_fallback_ctrl) {
+  // An authenticated AUDP connection carries both control and data from the first session.
+  if (enable_fallback_ctrl || (ep->ctrl_conn_ && ep->ctrl_conn_->audp_)) {
     return get_ctrl_connection(ep);
   }
   return nullptr;

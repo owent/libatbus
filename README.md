@@ -2,6 +2,8 @@
 
 用于搭建高性能、全异步(a)、树形结构(t)的BUS消息系统的跨平台框架库
 
+通过 `audp://127.0.0.1:port` 或 `audp://[::1]:port` 可在 UDP 上建立经过身份验证的连接。默认可靠、有序，支持小消息合包、分片重传和 XOR 修复。启用时为对端配置共享凭据和方向授权。[配置、通道接口与协议说明](docs/AUDP.md)
+
 [![ci-badge]][ci-link]
 [![codeql-badge]][codeql-link]
 [![codecov badge]][codecov status]

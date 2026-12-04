@@ -12,6 +12,7 @@ This skill covers the libatbus wire protocol, ECDH key exchange handshake, encry
 - `include/libatbus_protocol.proto` — Protobuf v3 protocol definition (source of truth for all message types)
 - `include/atbus_connection_context.h` — ECDH handshake, cipher/compression negotiation, pack/unpack API
 - `src/atbus_connection_context.cpp` — Implementation of handshake, algorithm selection, message encryption/compression
+- Follow the [AUDP wire design](../../../docs/AUDP.md) for changes to the UDP transport. The `channel_io_stream_udp` sources separate the long-header codec, socket lifecycle, registration handshake and session delivery. Run the `audp*` and `atbus_node_msg.audp*` filters to cover both the transport and node entry points. Verify the stored stream vectors when changing shared framing or crypto.
 - `include/atbus_message_handler.h` — Message dispatch table, access_data signature generation
 - `src/atbus_message_handler.cpp` — Handlers for register, ping/pong, forward, handshake_confirm
 - `include/atbus_node.h` — Node configuration (`conf_t`) with crypto/compression settings
@@ -397,7 +398,7 @@ Set `ATBUS_TEST_VECTOR_OUTPUT_DIR` to a directory under the build tree when runn
 
 ## Common Pitfalls
 
-1. **Control messages are never encrypted**: `register`, `ping/pong`, and `handshake_confirm` are always plaintext. Don't try to add encryption to them.
+1. **ATCP control messages**: The stream message codec sends registration, ping/pong and handshake confirmation in plaintext. AUDP encrypts registration at the datagram boundary.
 
 2. **Sequence ID prevents replay**: The handshake sequence ID must match between client's ping and server's pong. Mismatched sequences return `EN_ATBUS_ERR_CRYPTO_HANDSHAKE_SEQUENCE_EXPIRED`.
 

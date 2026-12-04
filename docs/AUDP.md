@@ -1,6 +1,8 @@
 # AUDP v1 连接层设计
 
-AUDP 是 `channel_io_stream` 模块中拟通过 `audp://host:port` 传输 libatbus 消息的连接层，默认可靠、有序，发送端默认开启小包合并，发送冗余系数默认为 0.125（每 8 个首发业务 DATA 生成一个 XOR 修复包）。模块复用现有 libuv、atframe_utils 和 protobuf，通过专用接口管理 UDP socket 和其上的多条逻辑连接。cookie 和注册参数直接放进现有注册请求/响应。建连后的 DATA、ACK、FEC 和 PROBE 均使用 `message_body.audp_packet_data`，由 UDP 通道消费。本文定义待实现的接口和 v1 线格式。
+AUDP 是 `channel_io_stream` 模块中通过 `audp://host:port` 传输 libatbus 消息的连接层，默认可靠、有序，发送端默认开启小包合并，发送冗余系数默认为 0.125（每 8 个首发业务 DATA 生成一个 XOR 修复包）。模块复用现有 libuv、atframe_utils 和 protobuf，通过专用接口管理 UDP socket 和其上的多条逻辑连接。cookie 和注册参数直接放进现有注册请求/响应。建连后的 DATA、ACK、FEC 和 PROBE 均使用 `message_body.audp_packet_data`，由 UDP 通道消费。
+
+使用 `node::listen` 和 `node::connect` 接入节点。双方都要配置至少 32 B 的共享凭据，在 `node::conf_t::audp_permissions` 按凭据、方向和对端 bus ID 授权。临时命令客户端可使用显式授权的零 ID；命令权限单独配置。向同一地址建立多条独立连接时使用 `node::connect_audp`。底层用户可在同一个 `io_stream_channel` 上绑定 IPv4 或 IPv6 socket，通过会话句柄投递和断开。[节点接口](../include/atbus_node.h) · [通道接口](../include/detail/libatbus_channel_io_stream_udp.h) · [节点命令用例](../test/case/atbus_node_msg_test.cpp)
 
 ## 复用边界
 
@@ -35,23 +37,24 @@ ACK 位图、信用、FEC 组成员和探测尺寸也没有对应的消息头字
 
 `node::get_iostream_channel()` 已负责创建 `io_stream_channel` 并接入节点的事件循环。AUDP 归入同一模块和 `atbus` 库，由同一个 `io_stream_run` 驱动。现有 `io_stream_connection` 持有 `adapter::stream_t`，其连接池按 fd 索引。同一 UDP fd 可以对应多个 CID，因此 UDP 使用两种独立的类型化句柄：`io_stream_udp_socket` 表示本地绑定，`io_stream_udp_connection` 表示该绑定上的一次 AUDP 会话。[通道类型](../include/detail/libatbus_channel_types.h) · [现有通道接口](../include/detail/libatbus_channel_export.h) · [节点入口](../src/atbus_node.cpp)
 
-### 新文件与职责
+### 实现文件
 
-| 拟新增文件（相对 libatbus 根目录） | 职责 |
+| 文件（相对 libatbus 根目录） | 职责 |
 | --- | --- |
 | `include/detail/libatbus_channel_io_stream_udp.h` | 在现有 `channel` 命名空间声明 UDP socket、逻辑连接、128 位 CID、选项、事件及下表的导出函数。由现有 `libatbus_channel_export.h` 引入。 |
-| `src/channel_io_stream_udp.cpp` | 实现 UDP 绑定、收发、监听、socket 关闭，以及父通道的接入和清理。持有 `uv_udp_t`、就绪队列与调度定时器，负责UDP 收发回调和按本地 CID 分发数据报。 |
-| `src/channel_io_stream_udp_connection.cpp` | 实现逻辑连接的拨号、认证、收发、状态查询和断开。维护每条会话的 PN、信用、分片、合包和 FEC，向 socket 的共享路径调度器提交待发报文。 |
-| `src/detail/channel_io_stream_udp_internal.h` | 两个实现文件共用的私有类型，用于取得父通道 loop 的私有声明，以及供原 `channel_io_stream.cpp` 调用的 UDP 关闭协作接口。 |
-| `test/case/channel_io_stream_udp_test.cpp` | 通过导出接口检查共享 socket、多连接、回调和关闭顺序，并验证 TCP/pipe 与 AUDP 可共用一个父通道。 |
+| `src/channel_io_stream_udp.cpp` | 长头编解码，认证收到的原始帧头，保留注册正文原始字节。 |
+| `src/channel_io_stream_udp_socket.cpp` | 管理 UDP 绑定、按完整 CID 分发、收发回调和父通道关闭。每个绑定使用一个定时器，多个会话共享路径。 |
+| `src/channel_io_stream_udp_handshake.cpp` | 地址质询、严格或合并注册、控制分片、身份校验及会话密钥派生。 |
+| `src/channel_io_stream_udp_delivery.cpp` | 会话确认、双向探测、数据分片与合包、ACK、重传、拥塞控制、FEC 和统计快照。 |
+| `test/case/channel_io_stream_udp*_test.cpp` | 字节向量、握手边界、真实 UDP 收发、确定性丢包与生命周期。 |
 
-两个实现文件加入已有 `PROJECT_LIB_SRC_LIST`。导出函数按现有方式使用 `ATBUS_MACRO_API` 并在 .cpp 中定义。用于取得 loop 的私有入口沿用当前延迟创建和所有权规则。模块内部在首次成功 bind 时登记父通道与 socket 的归属，收包回调直接取得 socket 上下文。这样可以复用父通道的生命周期，同时保留现有公开结构体布局、用户 `data` 指针和 fd 连接池的语义。[源文件与安装规则](../src/CMakeLists.txt) · [事件循环和关闭流程](../src/channel_io_stream.cpp)
+UDP 绑定跟随父通道的事件循环和关闭流程。创建首个 libuv 句柄时登记归属，最后一个句柄关闭后释放父通道引用。同步收发回调借用绑定视图；异步发送持有自己的地址和数据直到完成。[源文件与安装规则](../src/CMakeLists.txt) · [事件循环和关闭流程](../src/channel_io_stream.cpp)
 
 ### UDP 与连接管理 API
 
-以下为拟新增的函数及参数约定。`out_*` 是输出参数，`channel` 是已初始化的 `io_stream_channel`。接口在该 channel 的 loop 所在线程上调用，沿用通道的整数错误码约定。
+`out_*` 是输出参数，`channel` 是已初始化的 `io_stream_channel`。接口在该 channel 的 loop 所在线程上调用，沿用通道的整数错误码约定。
 
-| 拟定调用 | 成功后的行为 |
+| 调用 | 成功后的行为 |
 | --- | --- |
 | `io_stream_udp_bind(channel, local_addr, options, events, out_socket)` | 在父通道上创建并绑定 UDP socket。允许端口 0；`io_stream_udp_get_local_address(socket, out_addr)` 返回实际绑定地址。bind 后即可从该 socket 拨号。 |
 | `io_stream_udp_get_native_handle(const io_stream_connection *connection) → adapter::udp_t *` | 在所属 loop 上，从UDP 收发回调传入的连接视图借用本次收发的 `uv_udp_t`。普通 TCP/pipe 连接或绑定已关闭时返回空指针。 |
@@ -59,11 +62,14 @@ ACK 位图、信用、FEC 组成员和探测尺寸也没有对应的消息头字
 | `io_stream_udp_connect(socket, peer_addr, options, out_conn)` | 创建独立 CID 并返回 pending 句柄，可用于取消拨号。对同一地址再次显式调用会得到另一条连接。认证、注册和双向基线探测完成后通知就绪。 |
 | `io_stream_udp_find_connection(socket, local_cid, out_conn)` | 在该绑定上查找已有连接；未命中返回错误。`io_stream_udp_get_connection_info(conn, out_info)` 返回状态、本地 CID、已知的对端 CID 和路径快照。 |
 | `io_stream_udp_get_loss_stats(conn, out_stats)` | 复制该连接本地发送方向的丢包估计、样本覆盖率及接收方向的观测计数。支持就绪前查询和关闭后的最终快照，详见[丢包率统计](#丢包率统计)。 |
+| `io_stream_udp_get_socket_stats(socket, out_stats)` | 按方向分别读取初始长头与后续注册长头的数据报数和 AUDP 字节数。入站只统计通过认证的包，出站在本地发送成功后统计。 |
 | `io_stream_udp_send(conn, buf, len)` | 在已就绪连接上接纳一个完整编码块；返回成功表示已将借用的字节复制入有界队列，调用方可释放原缓冲。队列已满时同步返回错误，整块均未入队。 |
 | `io_stream_udp_disconnect(conn)` | 取消 pending 拨号或断开指定会话；会话终止通知至多一次，同一 socket 上其他 CID 可继续收发。 |
 | `io_stream_udp_close(socket)` | 停止该绑定接受新操作，结束所属会话，待在途发送与 libuv 关闭回调完成后通知 socket 已关闭。父通道上的其他绑定继续运行。 |
 
 `bind` 的 options 提供该绑定的握手适配器，用于选择凭据、创建每连接的注册上下文及校验和提交对端身份。节点入口安装 libatbus 的默认适配器。低层调用者须提供等价能力，缺少适配器时 bind 返回配置错误。`connect` 的 options 可指定期望的对端身份；调用方已知目标 bus ID 时必须传入并核对。主动拨号的并发数和频率由调用方管理。底层使用地址和 CID 路由已认证报文，节点适配器负责 endpoint 绑定和上线通知。`bind` 的 `options.packet_callbacks` 接受下节的 UDP 收发回调。由 node 创建绑定时，从 `node::conf_t::audp_packet_callbacks` 复制同一份设置，覆盖监听和主动拨号。
+
+注册请求和 confirm 的消息头各取一个非零序号，重发沿用原值。节点通过 `options.allocate_message_sequence` 复用自己的消息序号分配器。独立使用通道时可省略该回调，由 socket 递增分配并在回环时跳过 0。confirm 正文仍回显协商的握手序号。
 
 `events` 区分主动连接就绪、入站连接就绪、收到完整业务块、连接结束和 socket 关闭。拨号的同步失败不产生句柄或后续事件；已返回的 pending 句柄若握手失败，直接收到一次带原因的连接结束事件。接收回调中的字节在回调期间有效。句柄可由调用方持有至关闭之后，此时查询能辨认终态，发送返回已关闭错误。接收和定时回调持有有效引用并核对 generation。[libuv UDP 请求与回调](https://docs.libuv.org/en/v1.x/udp.html)
 
@@ -87,7 +93,7 @@ ACK 位图、信用、FEC 组成员和探测尺寸也没有对应的消息头字
 
 CID 在线上固定为 16 字节，原样收发和比较。默认从已初始化的 `atfw::util::crypto::dh::shared_context::random(output, size)` 取得随机字节；节点通过 `node::get_crypto_key_exchange_context()` 取得上下文。客户端的尝试随机值 A、服务端首次应答的 S 和监听器的 cookie 轮换密钥都用此密码学随机源，生成失败时结束对应操作。S 在本地绑定内还须通过 CID 碰撞检查。客户端的路由 CID 也可用 UUID 或其他算法生成的非零 16 字节值；服务端重新密封首次应答时必须独立随机生成 S，包括重发无状态质询、多 worker 和重启后的首答。全零 DCID 仅用于客户端首包。通道表可用 `std::array<uint8_t, 16>` 作键，哈希覆盖全部字节，命中后按完整键判等。[节点密钥上下文](../include/atbus_node.h)
 
-接入时验证随机源能传递后端错误。当前 atframe_utils 的 OpenSSL 分支用 `!RAND_bytes(...)` 判断失败，OpenSSL 规定只有返回 1 才成功，0 和 −1 均须传为错误。将这两种返回值列入依赖验收，失败后不得使用输出缓冲或退回普通伪随机数。[atframe_utils 随机源实现](https://github.com/atframework/atframe_utils/blob/75a9c27b04e19d4179d9925644d551bf5564140e/src/algorithm/crypto_dh.cpp#L1427-L1453) · [OpenSSL 返回值](https://docs.openssl.org/3.5/man3/RAND_bytes/#return-values)
+随机源应传递后端错误。当前工作区的 atframe_utils 已按 OpenSSL 契约检查 `RAND_bytes` 只有返回 1 才成功。`crypto_dh.random_propagates_backend_failure` 注入 0 和 −1，核对两者均返回错误。独立集成应使用包含此修复的 atframe_utils。[OpenSSL 返回值](https://docs.openssl.org/3.5/man3/RAND_bytes/#return-values)
 
 使用 UUID 时按 RFC 9562 的网络字节序编码。例如 `00112233-4455-4677-8899-aabbccddeeff` 对应 `00 11 22 33 44 55 46 77 88 99 aa bb cc dd ee ff`。从 Windows GUID 转换时，前三个整数字段按大端写入，其余 8 字节按原序复制。[RFC 9562 §4](https://www.rfc-editor.org/rfc/rfc9562.html#section-4)
 
@@ -189,11 +195,11 @@ AUDP 长头的 req/rsp 必须显式带 `audp_handshake`，即使普通完整响�
 
 **所有尺寸的命令都在注册、密钥确认和双向基线探测成功后走普通 DATA。** 一次调用对应一个 `custom_command_req`，服务端生成一个 `custom_command_rsp`。二者各用发送方向的业务 MID，并沿用同一条请求 sequence。小命令通常放进一个数据报，大命令使用普通消息的压缩、分片、合包、逐包认证、重组和可靠重传。这样服务端分配大块内存前已确认调用方身份和接收额度；握手重试也不会再次执行命令。注册期的 64 KiB 控制块专用于握手。
 
-**现有调用流程。** `app::send_last_command` 从本机应用配置的 `bus.listen` 中选一个地址，清除上游配置，以 `bus_id=0` 启动临时节点。SHM 路径预建目标 endpoint，发送后跳过响应等待。网络路径调用 `connect`，驱动 loop 等 `get_endpoint(conf_.id)`，再安装响应回调，将 `last_command_` 的各项作为独立字节参数交给 `node::send_custom_command`。它在发送后记录响应总数，等待计数变化，最后 reset 临时节点。当前回调忽略 sequence；若在等待中发现 endpoint 或数据连接消失，有些分支只跳出循环，可能返回此前发送成功的结果。[客户端实现](https://github.com/atframework/libatapp/blob/df6b7f6d0f94de34d87dfd11a4ef9decde8b1dff/src/atframe/atapp.cpp#L5581-L5781)
+`app::send_last_command` 从本机应用配置的 `bus.listen` 中选一个地址，清除上游配置，以 `bus_id=0` 启动临时节点。SHM 路径预建目标 endpoint，发送后跳过响应等待。AUDP 路径显式拨号，在已验证的目标连接上发起命令，将 `last_command_` 的各项作为独立字节参数发送，并按该连接和 sequence 等待签名响应。
 
 **AUDP 接入时序**
 
-1. 将 `audp://` 加入命令地址选择，作为可等待响应的异步双向通道。默认保留既有候选间的优先级，已有可用地址优先于新增 AUDP，仅配置 AUDP 时选它。同步标志与地址一起从最终胜出的候选取得；当前扫描只要遇见 SHM 就会设标志，Windows 跳过该候选时可能留下错误状态。连接、超时和等待响应均驱动绑定 UDP socket 的同一个 loop。
+1. 命令地址选择保留既有候选间的优先级，仅配置 AUDP 时选它。同步标志取自最终选中的地址。AUDP 的拨号、超时和响应等待均驱动绑定 UDP socket 的同一个 loop。
 2. 临时客户端拨目标 `conf_.id` 时请求可靠、有序模式。认证后的服务端身份须匹配目标，且选中 CID 已可发送业务。等待这条连接就绪或失败，不能只根据 endpoint 出现或全节点连接定时器数量判定。服务端允许命令授权中的零 ID，保留该连接作为回包路径。若监听端只允许不可靠模式，命令客户端在发送前报告模式不兼容。
 3. 发送前在选定连接上登记待处理请求的 sequence 和目标身份，并安装回调。复用 `send_custom_command` 构造参数、签名与带 sequence 的消息；发送和登记须使用同一实际连接。现有带 `send_data_options_t` 的重载可传入 sequence，适配时须将选路结果固定到这次拨号的句柄。入队失败即撤销登记。服务端完整重组并验签后调用现有命令处理器一次，将完整响应经原连接送回，保留请求 sequence。[命令构造与发送](../src/atbus_node.cpp) · [命令执行与回包](../src/atbus_message_handler.cpp)
 4. 客户端仅由匹配连接、响应方和 sequence 的完整已验签响应结束等待，空响应也可完成。消息层读取 `head.result_code`，将协议错误传回命令调用方，成功响应再按现有方式输出。包 ACK 或本地写完成只推进传输。共用一个由 `initialize_timeout` 限定的截止时间；若响应先于关闭到达，保留响应结果，若先超时或断连则明确返回错误。此时命令可能已经执行，客户端不能在新连接上自动重发。收到完整响应后立即调度最后的 ACK，在有界收尾时间内处理待发反馈和本地发送回调，再 reset。对 `stop` 等会关闭服务的命令，服务端也要给已生成的响应保留有界的发送和重传时间。
@@ -282,6 +288,8 @@ MID 标识一个完整编码块。每方向的业务和控制分别分配低 31 
 
 ### XOR 和冗余比例
 
+当前实现每个源包最多附加 8 份主动副本。有限负值停用主动冗余，非有限值或大于等于 9 的配置会在绑定时返回参数错误。
+
 拟在 `node::conf_t` 提供本地 `double audp_redundancy_ratio`，`node::default_conf` 设为 `0.125`。监听端和拨号端各自配置自己的发送方向，显式 0 在配置复制时保留。读取配置时一次性换算成以下两个整数，发包热路径只使用这两个整数。
 
 1. 只接受有限值。`r <= 0` 时关闭主动副本和 FEC。对 `r > 0`，取 `N = floor(r)`、`f = r − N`。每个首发业务 DATA 调度原件 1 份、额外副本 N 份，共 `1 + N` 次发送。N 超出本地可表示或允许的副本数时返回配置错误，转换前检查，不能截断或回绕。
@@ -319,7 +327,9 @@ MID 标识一个完整编码块。每方向的业务和控制分别分配低 31 
 
 每个 `io_stream_udp_socket` 复用一个就绪队列、一个 loop 唤醒（例如长寿命 `uv_async_t`）和一个单次 `uv_timer_t`。UDP 接口在所属 loop 上串行更新队列和就绪标志。flush 按连接轮转，每轮设包数或字节上限，有余量才继续发送，有剩余就绪项则再次唤醒。被窗口阻塞的连接等 ACK/信用或 PTO，被 pacer 阻塞的连接等待发送时刻；两者都不在就绪队列空转。
 
-每条连接只在带索引的小根堆保留一个单调时钟截止点，取 ACK、pacing、丢失/PTO、FEC 接收缓存过期、握手、idle 等任务的最早时间。更新局部期限后，只有新堆顶早于已安排的唤醒时才提前设置 timer。原堆顶延后可沿用早一次的唤醒，堆空时停止。触发时批量处理到期连接，按新堆顶设置下一次唤醒。关闭连接时同步移除堆项和就绪项，迟到回调验证 generation。libuv 1.x 对活动 timer 再次 start 会先 stop 再插入定时器堆，逐包更新会增加堆操作。实际吞吐影响取决于连接数、包率和回调负载，应以每秒重设次数、CPU 和入队到发送的 p99 实测。[libuv timer API](https://docs.libuv.org/en/v1.x/timer.html) · [libuv 定时器实现](https://github.com/libuv/libuv/blob/v1.x/src/timer.c)
+每条连接只登记一个单调时钟截止点，取 ACK、pacing、丢失/PTO、FEC 接收缓存过期、握手、idle 等任务的最早时间。socket 用 `std::multimap` 按截止时间排序，连接保留指向自身表项的迭代器，更新和关闭时可直接移除。只有最早截止时间提前时才重新设置 timer，延后时可沿用已安排的唤醒，表空时停止。触发时批量处理到期连接，再安排下一次唤醒。libuv 1.x 对活动 timer 再次 start 会先 stop 再插入定时器堆，逐包更新会增加堆操作。实际吞吐影响取决于连接数、包率和回调负载，应以每秒重设次数、CPU 和入队到发送的 p99 实测。[socket 调度实现](../src/channel_io_stream_udp_socket.cpp) · [libuv timer API](https://docs.libuv.org/en/v1.x/timer.html) · [libuv 定时器实现](https://github.com/libuv/libuv/blob/v1.x/src/timer.c)
+
+定时回调持有所取连接的引用。如果同批稍早的回调关闭了连接，调度器检查终态并跳过它。迟到的发送反馈按原连接和路径 generation 记账。
 
 ## 路径 MTU 和报文预算
 
@@ -370,7 +380,9 @@ MID 标识一个完整编码块。每方向的业务和控制分别分配低 31 
 
 ## Linux 默认值与缓存
 
-| Linux 启动时读取 | 默认用途 |
+绑定时可显式指定 socket 收发缓冲；未指定时保留内核默认值。连接信息提供内核读回的实际字节数。内核将 Linux 默认值和上限应用到 socket，应用无需为双倍记账再放大一次。用户态接收信用和内核缓冲分别计量。
+
+| Linux 参数 | 默认用途 |
 | --- | --- |
 | `/proc/sys/net/ipv4/udp_mem`、`udp_rmem_min`、`udp_wmem_min` | 第一项为所有 UDP socket 的页数预算，按运行时页大小换算。第二项为每 socket 在压力下的接收保障，单位字节。当前内核文档注明第三项对 UDP 发送记账无效。 |
 | `/proc/sys/net/core/{rmem,wmem}_{default,max}` | 配置 socket 队列，显式值优先。一个监听 socket 的所有会话共享内核缓冲。用 `getsockopt` 读回实际值，考虑 Linux 双倍记账。 |
@@ -382,11 +394,35 @@ MID 标识一个完整编码块。每方向的业务和控制分别分配低 31 
 
 ## 接入与验收
 
-1. 在地址解析与 scheme 通告中加入 `audp://`，由 node 的 listen/connect 适配层从 `get_iostream_channel()` 取得父通道并选择 UDP 绑定。`node::connect(addr)` 及其 endpoint 重载目前会通过 `connecting_list_by_channel` 合并同地址在途拨号。保留普通重试的幂等行为，提供显式新建 AUDP 连接的入口（或 connect 选项），返回独立 connection，按所选 UDP socket 和 local CID 登记和清理。带 endpoint 的拨号先记录预期身份，确认后才加入 endpoint 的控制/数据连接集合。按连接关闭时通过 connection 句柄操作。地址与 bus ID 都不能作为批量删除同址连接的依据。[当前拨号入口](../src/atbus_node.cpp)
-2. 先接入共享 socket、首包认证、PB 长头注册和单片 DATA，隔离节点分派。验证基本注册后再接入单包合并和地址质询回退，再接入业务合包、多片、ACK 和拥塞控制。可靠开关决定业务是否补发，顺序开关决定完整消息何时分发。在发送账本接入 PN 统计与快照查询，用可控 ACK 验证分母和迟到纠正后，再接上 XOR、路径探测并评估自适应 FEC。
-3. 用真实 UDP socket 在同一地址、同一 bus ID 上并行建两条连接。交错投递、丢包、重放和关闭一条，核对另一条的计时、预算及回调。覆盖同时拨号、CID 碰撞（含仅前/后 8 B 不同的 CID）、旧 CID 回包、接收截断、socket 关闭与尚未完成的发送回调。对照既有 ATCP 注册字节、KEY/IV 和编解码向量验收兼容性。[编解码用例](../test/case/atbus_connection_context_test.cpp) · [签名用例](../test/case/atbus_message_handler_test.cpp) · [TCP 通道用例](../test/case/channel_io_stream_tcp_test.cpp)
+普通 `node::connect` 合并同地址的在途拨号；`node::connect_audp` 每次返回独立连接。带预期身份的连接经注册确认后才加入 endpoint。使用返回的连接句柄断开指定会话。[节点拨号](../src/atbus_node.cpp) · [节点接入](../src/atbus_connection.cpp)
 
-原型用可控单调时钟和可指定丢包、乱序的收发队列复验下列条件。表中为验收目标。
+`atbus_unit_test -f 'audp*'` 覆盖长头向量、注册、IPv4/IPv6 绑定和会话投递；`atbus_unit_test -f 'atbus_node_msg.audp*'` 通过节点入口检验按连接鉴权、分片命令及重拨。修改共享消息帧或密钥派生时，也要运行对照已有文件的 `atbus_connection_context_crosslang.verify*`。[通道测试](../test/case/channel_io_stream_udp_socket_test.cpp) · [注册测试](../test/case/channel_io_stream_udp_handshake_test.cpp) · [投递与向量](../test/case/channel_io_stream_udp_test.cpp)
+
+`benchmark_audp <消息数> <同址会话数> <每会话突发数> <合包 0/1> <冗余系数> [每 32 条消息的回调忙时微秒数]` 在真实回环 socket 上传输 64 B 消息，逐条核对首次发送与投递的消息 ID，报告 DATA、FEC、ACK_ONLY 包数、入队到首次 UDP 提交及业务投递的 p50/p99、CPU 和峰值内存。最后一项默认 0，可设为 0..100000，使接收回调每交付 32 条消息就在 loop 线程上忙等指定时间。突发数 1 模拟低频流，每次收完当前消息后休眠 1 ms。超过单个密钥包数预算时，工具在新 CID 上继续提交新消息，并报告重拨数。[回环负载工具](../tools/benchmark_audp.cpp)
+
+首次提交从 `io_stream_udp_send` 成功入队返回计时，到包含该 MID 首片的首发 DATA 成功交给 libuv 为止。同一数据报携带的首片共享提交时刻。两个 socket 均在业务阶段记录单次 timer 回调的 libuv 单调毫秒数，减去预约截止时刻，准时或提前记 0。
+
+以下数据来自 WSL2 Debian Release，进程固定在 Ryzen 7 9700X 的同一逻辑 CPU。每组运行三次，表内 p50、p99 取三次分位数的中位数。超期次数和回调总数为三次合计，最大超期取三次最大值。
+
+| 消息数 | 会话数 × 每会话突发 | 合包 | 冗余系数 | 每 32 条忙时（µs） | 入队至首次提交 p50 / p99（µs） | 超期次数 / timer 回调总数 | 超期 p99 / 最大值（ms） |
+| ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 × 1 | 开 | 0.125 | 0 | 22.6 / 56.8 | 3,087 / 4,681 | 2 / 2 |
+| 32,768 | 1 × 32 | 关 | 0 | 0 | 58.2 / 124.2 | 761 / 12,308 | 1 / 1 |
+| 32,768 | 1 × 32 | 开 | 0 | 0 | 14.7 / 45.4 | 69 / 6,173 | 1 / 1 |
+| 32,768 | 4 × 64 | 开 | 0.125 | 0 | 124.3 / 430.5 | 73 / 856 | 1 / 1 |
+| 32,768 | 4 × 64 | 开 | 0.125 | 2,000 | 216.5 / 12,587.9 | 781 / 1,269 | 17 / 31 |
+
+4 会话忙时负载的三次首次提交 p99 分别为 12.59、12.60、2.24 ms。同一轮可以连续执行多个应用回调，timer 的超期量包含这一轮累积的等待时间。
+
+可靠乱序回环用例将接收信用设为两条消息。丢弃第一个 MID 的尾片后，第二条只交付一次，第三条等到第一条补齐、退休前缀推进至 2 后才发送。一次 Debian C++17 测量中，从观察到第二条交付至第三条开始发送为 20.1 ms，三条消息共 1,596 B，从入队至全部确认的有效吞吐为 78,693 B/s。用例按投递顺序和信用状态断言，每次运行单独记录耗时。[投递测试](../test/case/channel_io_stream_udp_socket_test.cpp)
+
+Debian Release 回环实测中，1,024 条 64 B 消息按每轮 32 条发送，关闭合包时发出 1,024 个业务 DATA，开启后为 65 个。冗余系数设为 0.125 时额外发出 8 个 FEC。用 `benchmark_audp 8400000 1 128 0 0` 连续提交 840 万条消息，经历一次密钥预算换代，所有消息均通过 ID 核对。Windows 和 Linux 上分别以独立 libatapp 进程运行仅配置 AUDP 的 `echo` 和 `stop`，均收到命令响应并正常退出。
+
+Linux 独立进程故障验收中，只放行请求的传输 ACK、丢弃命令响应时，配置 2 秒期限的客户端以超时退出。放行一次已签名的 `stop` 响应后丢弃最终 ACK，客户端只报告一次成功，服务端完成有界排空后退出。Linux 的 IPv6 回环也通过了 `echo` 和 `stop`。本轮 Windows 测试机的原生 UDP6 回环未能收包。独立 Windows Sandbox 中 ping ::1 成功，但 Device Guard 阻止了测试程序启动。IPv6 取消和 pending 拨号两项仍待在允许执行该构建且 UDP6 回环可用的 Windows 主机复验。
+
+加入首次提交和 timer 超期采样前，对同一组 1,024 条消息分别用 Valgrind DHAT 和 Callgrind 采样全进程（含握手与关闭）。关闭和开启合包时，分配次数分别为 49,870 和 33,610，`uv_timer_start` 调用分别为 297 和 248。DHAT 观测到的拷贝量分别为 843,171 B 和 919,465 B。表中的时延在独立进程中测量，未附加 Valgrind。
+
+下表列出协议验收目标。确定性用例可控制 PN、时间、ACK 和丢包位置；实际链路的封装与拥塞表现需要在对应部署环境测量。
 
 | 场景 | 必须观察到的结果 |
 | --- | --- |

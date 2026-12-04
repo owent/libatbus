@@ -16,6 +16,7 @@
 
 #include "detail/buffer.h"
 #include "detail/libatbus_error.h"
+#include "detail/message_frame.h"
 #include "libatbus_protocol.h"  // NOLINT: build/include_subdir
 
 ATBUS_MACRO_NAMESPACE_BEGIN
@@ -230,11 +231,7 @@ static ATBUS_ERROR_TYPE _generate_key_iv(protocol::ATBUS_CRYPTO_KDF_TYPE /*type*
 
 static uint64_t _generate_handshake_sequence_id() {
   static std::atomic<uint64_t> seq_id(_build_handshake_sequence_init_id());
-  uint64_t ret = ++seq_id;
-  while (ret <= 1) {
-    ret = ++seq_id;
-  }
-  return ret;
+  return detail::allocate_sequence([] { return ++seq_id; }, 2);
 }
 
 static size_t _padding_temporary_buffer_block(size_t size) noexcept {
@@ -422,20 +419,14 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::unpack_message(message &m, 
   }
 
   // decode
-  uint64_t head_size = 0;
-  size_t head_vint_size = ::atframework::atbus::detail::fn::read_vint(
-      head_size, reinterpret_cast<const void *>(input.data()), input.size());
-  if (head_vint_size == 0) {
-    return EN_ATBUS_ERR_INVALID_SIZE;
-  }
-
-  if (static_cast<size_t>(head_size) + head_vint_size > input.size()) {
+  gsl::span<const unsigned char> head_bytes;
+  const size_t prefix_size = detail::split_message_head(input, input.size(), head_bytes);
+  if (prefix_size == 0) {
     return EN_ATBUS_ERR_INVALID_SIZE;
   }
 
   auto &head = m.mutable_head();
-  if (!head.ParseFromArray(reinterpret_cast<const uint8_t *>(input.data() + head_vint_size),
-                           static_cast<int>(head_size))) {
+  if (!head.ParseFromArray(head_bytes.data(), static_cast<int>(head_bytes.size()))) {
     return EN_ATBUS_ERR_UNPACK;
   }
 
@@ -448,7 +439,7 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::unpack_message(message &m, 
   }
 
   // Step - 1: 解密阶段
-  gsl::span<const unsigned char> next_block = input.subspan(head_vint_size + head_size);
+  gsl::span<const unsigned char> next_block = input.subspan(prefix_size);
   const auto &crypt_info = head.crypto();
   static_buffer_block decrypt_data_block;
   if (crypt_info.algorithm() != protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
@@ -567,9 +558,7 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_generate_self_key
   handshake_self_public_key_.clear();
   std::vector<unsigned char> handshake_self_private_key;
   handshake_dh_ = atfw::util::memory::make_strong_rc<::atfw::util::crypto::dh>();
-  handshake_dh_->init(handshake_ctx_);
-
-  if (handshake_dh_->make_params(handshake_self_private_key) != 0) {
+  if (handshake_dh_->init(handshake_ctx_) != 0 || handshake_dh_->make_params(handshake_self_private_key) != 0) {
     return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_KEY_PAIR;
   }
 
@@ -578,6 +567,18 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_generate_self_key
   }
 
   return EN_ATBUS_ERR_SUCCESS;
+}
+
+ATBUS_ERROR_TYPE connection_context::calculate_peer_secret(const protocol::crypto_handshake_data &peer,
+                                                           std::vector<unsigned char> &secret) {
+  if (!handshake_dh_ || handshake_sequence_id_ != peer.sequence() || crypto_key_exchange_algorithm_ != peer.type()) {
+    return EN_ATBUS_ERR_CRYPTO_ALGORITHM_NOT_MATCH;
+  }
+  if (handshake_dh_->read_public(reinterpret_cast<const unsigned char *>(peer.public_key().data()),
+                                 peer.public_key().size()) != 0) {
+    return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
+  }
+  return handshake_dh_->calc_secret(secret) == 0 ? EN_ATBUS_ERR_SUCCESS : EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
 }
 
 ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_read_peer_key(
@@ -623,20 +624,14 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_read_peer_key(
       }
     }
 
-    if (handshake_dh_->read_public(reinterpret_cast<const unsigned char *>(peer_pub_key.public_key().data()),
-                                   peer_pub_key.public_key().size()) != 0) {
-      ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
-      break;
-    }
-
     if (crypto_select_algorithm_ == protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
       ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
       break;
     }
 
     std::vector<unsigned char> shared_secret;
-    if (handshake_dh_->calc_secret(shared_secret) != 0) {
-      ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
+    ret = calculate_peer_secret(peer_pub_key, shared_secret);
+    if (ret != EN_ATBUS_ERR_SUCCESS) {
       break;
     }
 
@@ -772,24 +767,16 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
   auto &head = m.mutable_head();
   size_t body_size = static_cast<size_t>(head.body_size());
 
-  size_t head_size = head.ByteSizeLong();
-
-  unsigned char head_len_buffer[16];
-  size_t head_vint_size = ::atframework::atbus::detail::fn::write_vint(
-      static_cast<uint64_t>(head_size), reinterpret_cast<void *>(head_len_buffer), sizeof(head_len_buffer));
-
-  size_t total_size = head_vint_size + head_size + body_size;
+  const detail::message_frame_header prefix(head);
+  size_t total_size = prefix.size() + body_size;
 
   static_buffer_block buffer = _allocate_temporary_buffer_block(total_size);
-  memcpy(buffer.data(), head_len_buffer, head_vint_size);
-  auto *next_buffer = head.SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t *>(buffer.data() + head_vint_size));
-  if (next_buffer - reinterpret_cast<uint8_t *>(buffer.data()) != static_cast<ptrdiff_t>(head_vint_size + head_size)) {
+  if (!prefix.write(buffer.data())) {
     return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
   }
   const auto *body = m.get_body();
   if (body != nullptr && body_size > 0) {
-    next_buffer =
-        body->SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t *>(buffer.data() + head_vint_size + head_size));
+    auto *next_buffer = body->SerializeWithCachedSizesToArray(buffer.data() + prefix.size());
     if (next_buffer - reinterpret_cast<uint8_t *>(buffer.data()) != static_cast<ptrdiff_t>(total_size)) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
     }
@@ -869,9 +856,6 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
     }
   }
 
-  size_t head_size = 0;
-  unsigned char head_len_buffer[16];
-  size_t head_vint_size = 0;
   static_buffer_block final_buffer;
 
   // Step - 1: body压缩
@@ -944,24 +928,18 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
 
   // Step - 2: body加密
   if (crypto_algorithm == protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
-    head_size = head.ByteSizeLong();
-    head_vint_size = ::atframework::atbus::detail::fn::write_vint(
-        static_cast<uint64_t>(head_size), reinterpret_cast<void *>(head_len_buffer), sizeof(head_len_buffer));
+    const detail::message_frame_header prefix(head);
 
-    size_t total_size = head_vint_size + head_size + body_data_span.size();
+    size_t total_size = prefix.size() + body_data_span.size();
     final_buffer = _allocate_temporary_buffer_block(total_size);
 
-    memcpy(final_buffer.data(), head_len_buffer, head_vint_size);
-    auto *next_buffer =
-        head.SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t *>(final_buffer.data() + head_vint_size));
-    if (next_buffer - reinterpret_cast<uint8_t *>(final_buffer.data()) !=
-        static_cast<ptrdiff_t>(head_vint_size + head_size)) {
+    if (!prefix.write(final_buffer.data())) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
     }
     if (!body_data_span.empty()) {
-      memcpy(final_buffer.data() + head_vint_size + head_size, body_data_span.data(), body_data_span.size());
+      memcpy(final_buffer.data() + prefix.size(), body_data_span.data(), body_data_span.size());
     }
-    final_buffer.set_used(head_vint_size + head_size + body_data_span.size());
+    final_buffer.set_used(prefix.size() + body_data_span.size());
     return buffer_result_t::make_success(std::move(final_buffer));
   }
 
@@ -989,52 +967,39 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
     size_t body_at_least_size = body_data_span.size() + crypto_info->aad().size() + send_cipher_->get_block_size() +
                                 send_cipher_->get_tag_size();
     // 这时候header数据已经固定，可以计算长度了
-    head_size = head.ByteSizeLong();
-    head_vint_size = ::atframework::atbus::detail::fn::write_vint(
-        static_cast<uint64_t>(head_size), reinterpret_cast<void *>(head_len_buffer), sizeof(head_len_buffer));
+    const detail::message_frame_header prefix(head);
 
-    size_t total_size = head_vint_size + head_size + body_at_least_size;
+    size_t total_size = prefix.size() + body_at_least_size;
     final_buffer = _allocate_temporary_buffer_block(total_size);
 
-    memcpy(final_buffer.data(), head_len_buffer, head_vint_size);
-    auto *next_buffer =
-        head.SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t *>(final_buffer.data() + head_vint_size));
-    if (next_buffer - reinterpret_cast<uint8_t *>(final_buffer.data()) !=
-        static_cast<ptrdiff_t>(head_vint_size + head_size)) {
+    if (!prefix.write(final_buffer.data())) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
     }
 
     int encrypt_result = send_cipher_->encrypt_aead(
-        body_data_span.data(), body_data_span.size(), final_buffer.data() + head_vint_size + head_size,
-        &body_at_least_size, reinterpret_cast<const unsigned char *>(crypto_info->aad().data()),
-        crypto_info->aad().size());
+        body_data_span.data(), body_data_span.size(), final_buffer.data() + prefix.size(), &body_at_least_size,
+        reinterpret_cast<const unsigned char *>(crypto_info->aad().data()), crypto_info->aad().size());
     if (encrypt_result < 0) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_CRYPTO_ENCRYPT);
     }
-    final_buffer.set_used(head_vint_size + head_size + body_at_least_size);
+    final_buffer.set_used(prefix.size() + body_at_least_size);
   } else {
     size_t body_at_least_size = body_data_span.size() + send_cipher_->get_block_size();
     // 这时候header数据已经固定，可以计算长度了
-    head_size = head.ByteSizeLong();
-    head_vint_size = ::atframework::atbus::detail::fn::write_vint(
-        static_cast<uint64_t>(head_size), reinterpret_cast<void *>(head_len_buffer), sizeof(head_len_buffer));
+    const detail::message_frame_header prefix(head);
 
-    size_t total_size = head_vint_size + head_size + body_at_least_size;
+    size_t total_size = prefix.size() + body_at_least_size;
     final_buffer = _allocate_temporary_buffer_block(total_size);
 
-    memcpy(final_buffer.data(), head_len_buffer, head_vint_size);
-    auto *next_buffer =
-        head.SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t *>(final_buffer.data() + head_vint_size));
-    if (next_buffer - reinterpret_cast<uint8_t *>(final_buffer.data()) !=
-        static_cast<ptrdiff_t>(head_vint_size + head_size)) {
+    if (!prefix.write(final_buffer.data())) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
     }
 
-    if (send_cipher_->encrypt(body_data_span.data(), body_data_span.size(),
-                              final_buffer.data() + head_vint_size + head_size, &body_at_least_size) < 0) {
+    if (send_cipher_->encrypt(body_data_span.data(), body_data_span.size(), final_buffer.data() + prefix.size(),
+                              &body_at_least_size) < 0) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_CRYPTO_ENCRYPT);
     }
-    final_buffer.set_used(head_vint_size + head_size + body_at_least_size);
+    final_buffer.set_used(prefix.size() + body_at_least_size);
   }
 
   return buffer_result_t::make_success(std::move(final_buffer));

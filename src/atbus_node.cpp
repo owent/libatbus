@@ -49,6 +49,7 @@
 #endif
 
 #include "detail/buffer.h"
+#include "detail/message_frame.h"
 
 #include "atbus_message_handler.h"  // NOLINT: build/include_subdir
 
@@ -188,6 +189,13 @@ ATBUS_MACRO_API node::conf_t &node::conf_t::operator=(const conf_t &other) {
   access_token_max_number = other.access_token_max_number;
   access_tokens = other.access_tokens;
   overwrite_listen_path = other.overwrite_listen_path;
+  audp_permissions = other.audp_permissions;
+  audp_packet_callbacks = other.audp_packet_callbacks;
+  audp_max_udp = other.audp_max_udp;
+  audp_supported_modes = other.audp_supported_modes;
+  audp_combined_registration = other.audp_combined_registration;
+  audp_send_coalesce = other.audp_send_coalesce;
+  audp_redundancy_ratio = other.audp_redundancy_ratio;
 
   crypto_key_exchange_type = other.crypto_key_exchange_type;
   crypto_key_refresh_interval = other.crypto_key_refresh_interval;
@@ -330,6 +338,13 @@ ATBUS_MACRO_API void node::default_conf(conf_t *conf) {
 #endif
 
   // 压缩算法
+  conf->audp_permissions.clear();
+  conf->audp_packet_callbacks = {};
+  conf->audp_max_udp = 0;
+  conf->audp_supported_modes = 0x0f;
+  conf->audp_combined_registration = false;
+  conf->audp_send_coalesce = true;
+  conf->audp_redundancy_ratio = 0.125;
   conf->compression_allow_algorithms.clear();
   conf->compression_allow_algorithms.reserve(4);
 #if defined(ATBUS_MACRO_COMPRESSION_ZSTD) && ATBUS_MACRO_COMPRESSION_ZSTD
@@ -660,6 +675,16 @@ ATBUS_MACRO_API int node::reset() {
     }
   }
   proc_connections_.clear();
+  while (!audp_connections_.empty()) {
+    auto conn = audp_connections_.begin()->second;
+    conn->reset();
+  }
+  for (auto &socket : audp_dial_sockets_) {
+    if (socket) {
+      channel::io_stream_udp_close(socket);
+      socket.reset();
+    }
+  }
 
   // 销毁endpoint
   if (node_upstream_.node_) {
@@ -1064,13 +1089,46 @@ ATBUS_MACRO_API int node::listen(gsl::string_view addr_str) {
   return EN_ATBUS_ERR_SUCCESS;
 }
 
+ATBUS_MACRO_API int node::connect_audp(gsl::string_view addr, const channel::io_stream_udp_connect_options &options,
+                                       connection::ptr_t &out) {
+  out.reset();
+  if (state_ == state_t::kCreated) {
+    return EN_ATBUS_ERR_NOT_INITED;
+  }
+  channel::channel_address_t address;
+  if (!channel::make_address(addr, address) || address.scheme != "audp") {
+    return EN_ATBUS_ERR_CHANNEL_ADDR_INVALID;
+  }
+  auto conn = connection::create(this, addr, false, false);
+  if (!conn) {
+    return EN_ATBUS_ERR_MALLOC;
+  }
+  conn->audp_->options = options;
+  int result = conn->connect();
+  if (result == EN_ATBUS_ERR_SUCCESS) {
+    out = std::move(conn);
+  } else {
+    conn->reset();
+  }
+  return result;
+}
+
+ATBUS_MACRO_API bool node::has_pending_audp_send() const {
+  for (const auto &entry : audp_connections_) {
+    if (entry.second->has_pending_audp_send()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 ATBUS_MACRO_API int node::connect(gsl::string_view addr_str) {
   if (state_t::kCreated == state_) {
     return EN_ATBUS_ERR_NOT_INITED;
   }
 
   // if there is already connection of this addr not completed, just return success
-  auto iter = event_timer_.connecting_list_by_channel.find(std::string{addr_str});
+  auto iter = event_timer_.connecting_list_by_channel.find(connection::pending_address_key(addr_str));
   if (iter != event_timer_.connecting_list_by_channel.end()) {
     if (iter->second && !iter->second->is_connected()) {
       return EN_ATBUS_ERR_SUCCESS;
@@ -1094,6 +1152,9 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str) {
 
   int ret = conn->connect();
   if (ret < 0) {
+    if (conn->audp_) {
+      conn->reset();
+    }
     return ret;
   }
 
@@ -1112,9 +1173,11 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str, endpoint *ep) {
   }
 
   // if there is already connection of this addr not completed, just return success
-  auto iter = event_timer_.connecting_list_by_channel.find(std::string{addr_str});
+  auto iter = event_timer_.connecting_list_by_channel.find(connection::pending_address_key(addr_str));
   if (iter != event_timer_.connecting_list_by_channel.end()) {
-    if (iter->second && !iter->second->is_connected() && iter->second->get_binding() == ep) {
+    if (iter->second && !iter->second->is_connected() &&
+        (iter->second->get_binding() == ep ||
+         (iter->second->audp_ && iter->second->audp_->options.expected_bus_id == ep->get_id()))) {
       return EN_ATBUS_ERR_SUCCESS;
     }
   }
@@ -1124,6 +1187,14 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str, endpoint *ep) {
     return EN_ATBUS_ERR_MALLOC;
   }
 
+  if (conn->audp_) {
+    conn->audp_->options.expected_bus_id = ep->get_id();
+    int result = conn->connect();
+    if (result < 0) {
+      conn->reset();
+    }
+    return result;
+  }
   int ret = conn->connect();
   if (ret < 0) {
     return ret;
@@ -1245,6 +1316,19 @@ ATBUS_MACRO_API int node::send_custom_command(bus_id_t tid, gsl::span<gsl::span<
 
 ATBUS_MACRO_API int node::send_custom_command(bus_id_t tid, gsl::span<gsl::span<const unsigned char>> args,
                                               send_data_options_t &options) {
+  return send_custom_command_impl(tid, nullptr, args, options);
+}
+
+ATBUS_MACRO_API int node::send_custom_command(connection &conn, gsl::span<gsl::span<const unsigned char>> args,
+                                              send_data_options_t &options) {
+  if (conn.owner_ != this || !conn.audp_ || !conn.is_connected()) {
+    return EN_ATBUS_ERR_ATNODE_NO_CONNECTION;
+  }
+  return send_custom_command_impl(conn.audp_->peer_id, &conn, args, options);
+}
+
+int node::send_custom_command_impl(bus_id_t tid, connection *direct, gsl::span<gsl::span<const unsigned char>> args,
+                                   send_data_options_t &options) {
   if (state_t::kCreated == state_) {
     return EN_ATBUS_ERR_NOT_INITED;
   }
@@ -1289,11 +1373,18 @@ ATBUS_MACRO_API int node::send_custom_command(bus_id_t tid, gsl::span<gsl::span<
     arg_ptr->mutable_arg()->assign(reinterpret_cast<const char *>(arg.data()), arg.size());
   }
 
+  if (direct != nullptr) {
+    sign_custom_command(*body, direct);
+    return message_handler::send_message(*this, *direct, m);
+  }
   return send_message_impl(tid, m, &endpoint::get_data_connection, nullptr, nullptr, options, true);
 }
 
-void node::sign_custom_command(protocol::custom_command_data &body) {
-  if (!get_conf().access_tokens.empty()) {
+void node::sign_custom_command(protocol::custom_command_data &body, const connection *conn) {
+  if (conn && conn->audp_) {
+    message_handler::generate_access_data(*body.mutable_access_key(), get_id(), random_engine_.random(),
+                                          random_engine_.random(), {&conn->audp_->credential, 1}, body);
+  } else if (!get_conf().access_tokens.empty()) {
     message_handler::generate_access_data(
         *body.mutable_access_key(), get_id(), static_cast<uint64_t>(random_engine_.random()),
         static_cast<uint64_t>(random_engine_.random()), gsl::make_span(get_conf().access_tokens), body);
@@ -1670,6 +1761,9 @@ bool node::check_access_hash_impl(const protocol::access_data &access_key, atfw:
   for (const auto &access_token : conf_.access_tokens) {
     std::string real_signature = message_handler::calculate_access_data_signature(
         access_key, gsl::make_span(access_token.data(), access_token.size()), plaintext);
+    if (real_signature.size() != kSha256SignatureSize) {
+      continue;
+    }
     for (const auto &expect_signature : access_key.signature()) {
       if (real_signature == expect_signature) {
         if (credential_matched != nullptr) {
@@ -1996,7 +2090,9 @@ ATBUS_MACRO_API bool node::add_connection_timer(const connection::ptr_t &conn) {
     if (!added) {
       return false;
     }
-    event_timer_.connecting_list_by_channel[conn->get_address().address] = conn;
+    if (conn->get_address().scheme != "audp") {
+      event_timer_.connecting_list_by_channel[conn->get_address().address] = conn;
+    }
   }
 
   return true;
@@ -2175,8 +2271,8 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::on_new_connection(connection *conn) {
 
   // 如果ID有效，且是IO流连接，则发送注册协议
   // ID为0则是临时节点，不需要注册
-  if (conn->check_flag(connection::flag_t::kRegFd) && false == conn->check_flag(connection::flag_t::kListenFd) &&
-      conn->check_flag(connection::flag_t::kClientMode)) {
+  if (conn->get_address().scheme != "audp" && conn->check_flag(connection::flag_t::kRegFd) &&
+      false == conn->check_flag(connection::flag_t::kListenFd) && conn->check_flag(connection::flag_t::kClientMode)) {
     ATBUS_ERROR_TYPE ret = message_handler::send_register(message_body_type::kNodeRegisterReq, *this, *conn, 0,
                                                           allocate_message_sequence());
     if (ret != EN_ATBUS_ERR_SUCCESS) {
@@ -2250,7 +2346,10 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::on_custom_command_request(const endpoint 
                                                                  std::list<std::string> &rsp) {
   if (event_message_.on_custom_command_request) {
     flag_guard_t fgd(this, flag_t::kInCallback);
-    event_message_.on_custom_command_request(std::cref(*this), ep, conn, from, args, std::ref(rsp));
+    auto result = event_message_.on_custom_command_request(std::cref(*this), ep, conn, from, args, std::ref(rsp));
+    if (conn && conn->audp_) {
+      return static_cast<ATBUS_ERROR_TYPE>(result);
+    }
   }
   return EN_ATBUS_ERR_SUCCESS;
 }
@@ -2422,11 +2521,7 @@ ATBUS_MACRO_API int node::ping_endpoint(endpoint &ep) {
 }
 
 ATBUS_MACRO_API uint64_t node::allocate_message_sequence() {
-  uint64_t ret = 0;
-  while (!ret) {
-    ret = message_sequence_allocator_.inc();
-  }
-  return ret;
+  return detail::allocate_sequence([this] { return message_sequence_allocator_.inc(); });
 }
 
 ATBUS_MACRO_API void node::add_endpoint_gc_list(const endpoint::ptr_t &ep) {
@@ -3022,7 +3117,10 @@ ATBUS_ERROR_TYPE node::send_message_impl(bus_id_t tid, message_builder_ref_t mb,
     mb.mutable_head().set_sequence(allocate_message_sequence());
   }
   if (local_command && !conn->check_flag(connection::flag_t::kTrusted)) {
-    sign_custom_command(*mb.mutable_body().mutable_custom_command_req());
+    if (conn->audp_ && conn->audp_->peer_id != tid) {
+      return EN_ATBUS_ERR_ATNODE_BUS_ID_NOT_MATCH;
+    }
+    sign_custom_command(*mb.mutable_body().mutable_custom_command_req(), conn);
   }
   return message_handler::send_message(*this, *conn, mb);
 }

@@ -40,6 +40,7 @@
 
 #include "atbus_node.h"
 #include "detail/buffer.h"
+#include "detail/channel_io_stream_internal.h"
 #include "detail/libatbus_channel_export.h"
 #include "detail/libatbus_error.h"
 
@@ -229,29 +230,6 @@ union io_stream_sockaddr_switcher {
   sockaddr base;
   sockaddr_in ipv4;
   sockaddr_in6 ipv6;
-};
-
-struct UTIL_SYMBOL_LOCAL io_stream_flag_guard {
-  uint32_t *flags;
-  io_stream_channel::flag_t watch;
-  bool is_active;
-  io_stream_flag_guard(uint32_t &f, io_stream_channel::flag_t v) : flags(&f), watch(v) {
-    if (ATBUS_CHANNEL_IOS_CHECK_FLAG(*flags, watch)) {
-      is_active = false;
-    } else {
-      ATBUS_CHANNEL_IOS_SET_FLAG(*flags, watch);
-      is_active = true;
-    }
-  }
-
-  ~io_stream_flag_guard() {
-    if (is_active) {
-      ATBUS_CHANNEL_IOS_UNSET_FLAG(*flags, watch);
-    }
-  }
-
-  io_stream_flag_guard(const io_stream_flag_guard &other);
-  io_stream_flag_guard &operator=(const io_stream_flag_guard &other);
 };
 
 static int io_stream_disconnect_internal(io_stream_channel *channel, io_stream_connection *connection,
@@ -444,8 +422,7 @@ void io_stream_init_configure(io_stream_conf *conf) {
   conf->max_read_check_hash_failed_count = 10;
 }
 
-namespace {
-static adapter::loop_t *io_stream_get_loop(io_stream_channel *channel) {
+adapter::loop_t *io_stream_get_loop(io_stream_channel *channel) {
   if (nullptr == channel) {
     return nullptr;
   }
@@ -454,7 +431,12 @@ static adapter::loop_t *io_stream_get_loop(io_stream_channel *channel) {
     channel->ev_loop =
         reinterpret_cast<adapter::loop_t *>(malloc(sizeof(adapter::loop_t)));  // NOLINT(cppcoreguidelines-no-malloc)
     if (nullptr != channel->ev_loop) {
-      uv_loop_init(channel->ev_loop);
+      channel->error_code = uv_loop_init(channel->ev_loop);
+      if (channel->error_code != 0) {
+        free(channel->ev_loop);
+        channel->ev_loop = nullptr;
+        return nullptr;
+      }
       ATBUS_CHANNEL_IOS_SET_FLAG(channel->flags, io_stream_channel::flag_t::kIsLoopOwner);
     }
   }
@@ -462,6 +444,7 @@ static adapter::loop_t *io_stream_get_loop(io_stream_channel *channel) {
   return channel->ev_loop;
 }
 
+namespace {
 static bool io_stream_is_fork_child(ATFW_EXPLICIT_UNUSED_ATTR const io_stream_channel &channel) noexcept {
 #if defined(__unix__) || defined(__APPLE__)
   return channel.owner_pid != 0 && channel.owner_pid != atfw::atbus::node::get_pid();
@@ -471,6 +454,8 @@ static bool io_stream_is_fork_child(ATFW_EXPLICIT_UNUSED_ATTR const io_stream_ch
 #endif
 }
 }  // namespace
+
+bool io_stream_owns_process(const io_stream_channel &channel) { return !io_stream_is_fork_child(channel); }
 
 int io_stream_init(io_stream_channel *channel, adapter::loop_t *ev_loop, const io_stream_conf *conf) {
   if (nullptr == channel) {
@@ -516,6 +501,7 @@ int io_stream_close(io_stream_channel *channel) {
   }
 
   // 释放所有连接
+  io_stream_close_udp_sockets(channel);
   {
     std::vector<io_stream_connection *> pending_release;
     pending_release.reserve(channel->conn_pool.size());
@@ -2208,7 +2194,7 @@ void io_stream_show_channel(io_stream_channel *channel, std::ostream &out) {
       << "\tis_noblock: " << channel->conf.is_noblock << '\n'
       << "\tis_nodelay: " << channel->conf.is_nodelay << '\n'
       << "\tbacklog: " << channel->conf.backlog << '\n'
-      << "\tkeepalive: " << channel->conf.keepalive << '\n'
+      << "\tkeepalive: " << channel->conf.keepalive.count() << "us\n"
       << "\treceive_buffer_limit_size(Bytes): " << channel->conf.receive_buffer_limit_size << '\n'
       << "\treceive_buffer_max_size(Bytes): " << channel->conf.receive_buffer_max_size << '\n'
       << "\treceive_buffer_static_max_number: " << channel->conf.receive_buffer_static << '\n'
