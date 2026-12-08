@@ -12,6 +12,7 @@
 #include <chrono>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "detail/buffer.h"
@@ -37,8 +38,7 @@ static bool _allow_crypto(protocol::message_body::MessageTypeCase message_type) 
 }
 
 static bool _allow_compress(protocol::message_body::MessageTypeCase message_type, size_t body_size) {
-  // TODO: 需要进一步测试确定实际案例中的阈值
-  // 如果body本身太小，压缩的头部反而会导致整体膨胀，那就不如不压缩
+  // 消息体过小时，压缩头部可能让消息变大。阈值需结合实际消息验证。
   constexpr size_t kMinCompressSize = 512;
   constexpr size_t kLikelyCompressSize = 1024;
   constexpr size_t kGenericCompressSize = 2048;
@@ -215,14 +215,11 @@ static ::atfw::util::memory::strong_rc_ptr<::atfw::util::crypto::cipher> _create
 }
 
 static ATBUS_ERROR_TYPE _generate_key_iv(protocol::ATBUS_CRYPTO_KDF_TYPE /*type*/,
-                                         std::vector<unsigned char> &shared_secret, size_t key_iv_size,
-                                         std::vector<unsigned char> &key_iv) {
+                                         gsl::span<const unsigned char> shared_secret,
+                                         gsl::span<unsigned char> key_iv) {
   // FIXME: 目前只支持ATBUS_CRYPTO_KDF_HKDF_SHA256
-  key_iv.resize(key_iv_size);
-
   if (::atfw::util::crypto::hkdf::derive(atfw::util::crypto::digest_type_t::kSha256, nullptr, 0, shared_secret.data(),
                                          shared_secret.size(), nullptr, 0, key_iv.data(), key_iv.size()) != 0) {
-    key_iv.clear();
     return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_KDF_ERROR;
   }
   return EN_ATBUS_ERR_SUCCESS;
@@ -315,6 +312,26 @@ static static_buffer_block _allocate_temporary_buffer_block(size_t origin_size) 
   return {std::make_unique<unsigned char[]>(real_size), real_size, origin_size};
 }
 
+static ::atfw::util::crypto::dh::method_t _get_expected_dh_method(
+    protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE crypto_key_exchange_algorithm) noexcept {
+  switch (crypto_key_exchange_algorithm) {
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1:
+      return ::atfw::util::crypto::dh::method_t::kEcdh;
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768:
+    case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024:
+      return ::atfw::util::crypto::dh::method_t::kKem;
+    default:
+      return ::atfw::util::crypto::dh::method_t::kInvalid;
+  }
+}
+
 }  // namespace
 
 ATBUS_MACRO_API connection_context::connection_context(
@@ -327,7 +344,9 @@ ATBUS_MACRO_API connection_context::connection_context(
       handshake_sequence_id_(0),
       handshake_pending_confirm_(false),
       handshake_start_time_(std::chrono::system_clock::from_time_t(0)) {
-  if (!shared_dh_context || shared_dh_context->get_method() != ::atfw::util::crypto::dh::method_t::kEcdh) {
+  const auto expected_method = _get_expected_dh_method(crypto_key_exchange_algorithm_);
+  if (!shared_dh_context || expected_method == ::atfw::util::crypto::dh::method_t::kInvalid ||
+      shared_dh_context->get_method() != expected_method) {
     crypto_key_exchange_algorithm_ = protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE;
   }
 
@@ -565,15 +584,25 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_generate_self_key
   handshake_start_time_ = ::atfw::util::time::time_utility::sys_now();
 
   handshake_self_public_key_.clear();
-  std::vector<unsigned char> handshake_self_private_key;
   handshake_dh_ = atfw::util::memory::make_strong_rc<::atfw::util::crypto::dh>();
-  handshake_dh_->init(handshake_ctx_);
+  if (handshake_dh_->init(handshake_ctx_) != 0) {
+    handshake_dh_.reset();
+    return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_KEY_PAIR;
+  }
 
+  // KEM responder (peer_sequence_id != 0) skips local keypair generation and encapsulates in handshake_read_peer_key().
+  if (handshake_ctx_->get_method() == ::atfw::util::crypto::dh::method_t::kKem && peer_sequence_id != 0) {
+    return EN_ATBUS_ERR_SUCCESS;
+  }
+
+  std::vector<unsigned char> handshake_self_private_key;
   if (handshake_dh_->make_params(handshake_self_private_key) != 0) {
+    handshake_dh_.reset();
     return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_KEY_PAIR;
   }
 
   if (handshake_dh_->make_public(handshake_self_public_key_) != 0) {
+    handshake_dh_.reset();
     return EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_KEY_PAIR;
   }
 
@@ -623,21 +652,49 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_read_peer_key(
       }
     }
 
-    if (handshake_dh_->read_public(reinterpret_cast<const unsigned char *>(peer_pub_key.public_key().data()),
-                                   peer_pub_key.public_key().size()) != 0) {
-      ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
-      break;
-    }
+    ::atfw::util::crypto::dh::secret_buffer shared_secret;
+    if (handshake_ctx_ && handshake_ctx_->get_method() == ::atfw::util::crypto::dh::method_t::kKem) {
+      if (crypto_select_algorithm_ == protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
+        ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
+        break;
+      }
 
-    if (crypto_select_algorithm_ == protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
-      ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
-      break;
-    }
+      if (need_confirm) {
+        // Responder (server): read peer's encapsulation key (ek), encapsulate ciphertext (ct ->
+        // handshake_self_public_key_), then retrieve shared_secret.
+        handshake_self_public_key_.clear();
+        if (handshake_dh_->read_public(reinterpret_cast<const unsigned char *>(peer_pub_key.public_key().data()),
+                                       peer_pub_key.public_key().size(), &handshake_self_public_key_) != 0 ||
+            handshake_dh_->calc_secret(shared_secret) != 0) {
+          handshake_self_public_key_.clear();
+          ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
+          break;
+        }
+      } else {
+        // Initiator (client): decapsulate peer's ciphertext (ct) with local decapsulation key (dk) -> shared_secret.
+        if (handshake_dh_->calc_secret(shared_secret,
+                                       reinterpret_cast<const unsigned char *>(peer_pub_key.public_key().data()),
+                                       peer_pub_key.public_key().size()) != 0) {
+          ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
+          break;
+        }
+      }
+    } else {
+      if (handshake_dh_->read_public(reinterpret_cast<const unsigned char *>(peer_pub_key.public_key().data()),
+                                     peer_pub_key.public_key().size()) != 0) {
+        ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
+        break;
+      }
 
-    std::vector<unsigned char> shared_secret;
-    if (handshake_dh_->calc_secret(shared_secret) != 0) {
-      ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
-      break;
+      if (crypto_select_algorithm_ == protocol::ATBUS_CRYPTO_ALGORITHM_NONE) {
+        ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_NO_AVAILABLE_ALGORITHM;
+        break;
+      }
+
+      if (handshake_dh_->calc_secret(shared_secret) != 0) {
+        ret = EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET;
+        break;
+      }
     }
 
     // 初始化加密和解密cipher
@@ -661,8 +718,9 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE connection_context::handshake_read_peer_key(
     }
     uint32_t key_bits = send_cipher_->get_key_bits();
     uint32_t key_size = key_bits / 8;
-    std::vector<unsigned char> key_iv;
-    ret = _generate_key_iv(crypto_select_kdf_type_, shared_secret, iv_size + key_size, key_iv);
+    ::atfw::util::crypto::dh::secret_buffer key_iv(static_cast<size_t>(key_size) + iv_size);
+    ret = _generate_key_iv(crypto_select_kdf_type_, {shared_secret.data(), shared_secret.size()},
+                           {key_iv.data(), key_iv.size()});
     if (ret != 0) {
       break;
     }

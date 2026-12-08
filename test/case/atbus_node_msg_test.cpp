@@ -1620,7 +1620,7 @@ static std::unordered_set<std::string> get_available_cipher_algorithms() {
   return result;
 }
 
-// Helper: Get available DH algorithms
+// Helper: Get available DH/KEM algorithms
 static std::unordered_set<std::string> get_available_dh_algorithms() {
   std::unordered_set<std::string> result;
   for (auto &name : atfw::util::crypto::dh::get_all_curve_names()) {
@@ -1643,6 +1643,18 @@ static bool is_key_exchange_available(atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE
       return available.find("secp384r1") != available.end() || available.find("ecdh:secp384r1") != available.end();
     case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1:
       return available.find("secp521r1") != available.end() || available.find("ecdh:secp521r1") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512:
+      return available.find("kem:ml-kem-512") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768:
+      return available.find("kem:ml-kem-768") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024:
+      return available.find("kem:ml-kem-1024") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768:
+      return available.find("kem:x25519mlkem768") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768:
+      return available.find("kem:secp256r1mlkem768") != available.end();
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024:
+      return available.find("kem:secp384r1mlkem1024") != available.end();
     default:
       return false;
   }
@@ -1688,6 +1700,18 @@ static const char *get_key_exchange_name(atbus::protocol::ATBUS_CRYPTO_KEY_EXCHA
       return "SECP384R1";
     case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1:
       return "SECP521R1";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512:
+      return "ML-KEM-512";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768:
+      return "ML-KEM-768";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024:
+      return "ML-KEM-1024";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768:
+      return "X25519MLKEM768";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768:
+      return "SecP256r1MLKEM768";
+    case atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024:
+      return "SecP384r1MLKEM1024";
     default:
       return "Unknown";
   }
@@ -1763,6 +1787,12 @@ CASE_TEST(atbus_node_msg, crypto_config_key_exchange_algorithms) {
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1, "SECP256R1"},
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1, "SECP384R1"},
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1, "SECP521R1"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "ML-KEM-512"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "ML-KEM-768"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024, "ML-KEM-1024"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "X25519MLKEM768"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768, "SecP256r1MLKEM768"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "SecP384r1MLKEM1024"},
   };
 
   // Use AES-256-GCM as the default cipher for key exchange tests
@@ -1958,6 +1988,8 @@ CASE_TEST(atbus_node_msg, crypto_config_comprehensive_matrix) {
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1, "SECP256R1"},
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1, "SECP384R1"},
       {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1, "SECP521R1"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "ML-KEM-768"},
+      {atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "X25519MLKEM768"},
   };
 
   std::pair<atbus::protocol::ATBUS_CRYPTO_ALGORITHM_TYPE, const char *> cipher_algorithms[] = {

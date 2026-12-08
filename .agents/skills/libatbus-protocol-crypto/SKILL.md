@@ -1,16 +1,16 @@
 ---
 name: libatbus-protocol-crypto
-description: "Use when: working on libatbus protocol transport, ECDH handshakes, cipher/compression negotiation, message framing, access token auth, connection_context, or crypto-related tests."
+description: "Use when: working on libatbus protocol transport, ECDH/ML-KEM handshakes, cipher/compression negotiation, message framing, access token auth, connection_context, or crypto-related tests."
 ---
 
 # libatbus Protocol Transport & Crypto
 
-This skill covers the libatbus wire protocol, ECDH key exchange handshake, encryption/compression algorithm negotiation, message framing, and access token authentication.
+This skill covers the libatbus wire protocol, ECDH and post-quantum / hybrid ML-KEM key exchange handshakes, encryption/compression algorithm negotiation, message framing, and access token authentication.
 
 ## Key Files
 
 - `include/libatbus_protocol.proto` — Protobuf v3 protocol definition (source of truth for all message types)
-- `include/atbus_connection_context.h` — ECDH handshake, cipher/compression negotiation, pack/unpack API
+- `include/atbus_connection_context.h` — ECDH/ML-KEM handshake, cipher/compression negotiation, pack/unpack API
 - `src/atbus_connection_context.cpp` — Implementation of handshake, algorithm selection, message encryption/compression
 - `include/atbus_message_handler.h` — Message dispatch table, access_data signature generation
 - `src/atbus_message_handler.cpp` — Handlers for register, ping/pong, forward, handshake_confirm
@@ -24,11 +24,17 @@ This skill covers the libatbus wire protocol, ECDH key exchange handshake, encry
 
 ```protobuf
 enum ATBUS_CRYPTO_KEY_EXCHANGE_TYPE {
-  ATBUS_CRYPTO_KEY_EXCHANGE_NONE = 0;      // No encryption
-  ATBUS_CRYPTO_KEY_EXCHANGE_X25519 = 1;    // Recommended (TLS 1.3)
-  ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1 = 2; // P-256
-  ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1 = 3; // P-384
-  ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1 = 4; // P-521
+  ATBUS_CRYPTO_KEY_EXCHANGE_NONE = 0;                   // No encryption
+  ATBUS_CRYPTO_KEY_EXCHANGE_X25519 = 1;                 // Recommended classical (TLS 1.3)
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1 = 2;              // P-256
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1 = 3;              // P-384
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1 = 4;              // P-521
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512 = 11;            // FIPS 203 ML-KEM-512
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768 = 12;            // FIPS 203 ML-KEM-768
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024 = 13;           // FIPS 203 ML-KEM-1024
+  ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768 = 21;     // RFC 10024 hybrid (ML-KEM-768 || X25519)
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768 = 22;  // RFC 10024 hybrid (P-256 || ML-KEM-768)
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024 = 23; // RFC 10024 hybrid (P-384 || ML-KEM-1024)
 }
 ```
 
@@ -80,9 +86,15 @@ enum ATBUS_COMPRESSION_LEVEL {
 }
 ```
 
-## ECDH Key Exchange Handshake Flow
+## Key Exchange Handshake Flow (ECDH & ML-KEM)
 
-The handshake is carried within the ping/pong mechanism after node registration.
+The initial handshake runs inside `node_register_req`/`node_register_rsp`, and periodic re-keying runs inside `node_ping_req`/`node_pong_rsp`.
+
+For ML-KEM and hybrid ML-KEM (`ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_*` and `ATBUS_CRYPTO_KEY_EXCHANGE_*_ML_KEM_*`), `crypto_handshake_data.public_key` reuses the same field in TLS 1.3 `KeyShareEntry` style:
+- Client (initiator, `handshake_generate_self_key(0)`) generates `(ek, dk)` and sends raw `ek` in `public_key`.
+- Server (responder, `handshake_generate_self_key(peer_seq)` + `handshake_read_peer_key(..., true)`) runs `Encap(ek) -> (ct, shared_secret)` and returns raw `ct` in `public_key`.
+- Client (`handshake_read_peer_key(..., false)`) runs `Decap(dk, ct) -> shared_secret`.
+- Both sides derive `[KEY][IV]` with HKDF-SHA256 from `shared_secret`, and `access_data` HMAC-SHA256 authenticates `public_key` (`ek` on request, `ct` on response) without wire-format changes.
 
 ### Sequence Diagram
 
@@ -408,3 +420,4 @@ Set `ATBUS_TEST_VECTOR_OUTPUT_DIR` to a directory under the build tree when runn
 5. **AEAD vs non-AEAD**: GCM and Poly1305 ciphers are AEAD (authenticated encryption with associated data). CBC and XXTEA are non-AEAD. The pack/unpack code handles both, but AEAD validation failures cause `EN_ATBUS_ERR_CRYPTO_DECRYPT`.
 
 6. **Algorithm availability is build-time**: Compression algorithms depend on whether the library was built with zstd/lz4/snappy/zlib support. Use `connection_context::is_compression_algorithm_supported()` to check.
+7. **DH/KEM context method validation**: `connection_context::create()` verifies that `shared_dh_context->get_method()` matches `ATBUS_CRYPTO_KEY_EXCHANGE_TYPE` (`kEcdh` for ECDH enums, `kKem` for ML-KEM / hybrid ML-KEM enums). Mismatched contexts or backends without ML-KEM support (e.g., OpenSSL < 3.0, MbedTLS) fall back safely to `ATBUS_CRYPTO_KEY_EXCHANGE_NONE`.

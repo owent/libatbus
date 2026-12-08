@@ -492,6 +492,48 @@ ATBUS_MACRO_API void node::reload_crypto(
         }
         is_success = true;
         break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:ml-kem-512") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:ml-kem-768") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:ml-kem-1024") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:x25519mlkem768") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:secp256r1mlkem768") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
+      case protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024:
+        new_dh_ctx = ::atfw::util::crypto::dh::shared_context::create();
+        if (!new_dh_ctx || new_dh_ctx->init("kem:secp384r1mlkem1024") < 0) {
+          break;
+        }
+        is_success = true;
+        break;
       default:
         crypto_key_exchange_type = protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE;
         is_success = true;

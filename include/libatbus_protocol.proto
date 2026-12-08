@@ -47,11 +47,21 @@ enum ATBUS_CRYPTO_ALGORITHM_TYPE {
 
 enum ATBUS_CRYPTO_KEY_EXCHANGE_TYPE {
   ATBUS_CRYPTO_KEY_EXCHANGE_NONE = 0;
-  // golang 标准库只支持ECDH
+  // golang 标准库支持 ECDH (x25519/secp256r1/secp384r1/secp521r1) 以及 Go 1.24+ ML-KEM
   ATBUS_CRYPTO_KEY_EXCHANGE_X25519 = 1;     // x25519(TLS 1.3推荐)
   ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1 = 2;  // secp256r1, p-256
   ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1 = 3;  // secp384r1, p-384
   ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1 = 4;  // secp521r1, p-521
+
+  // 后量子纯 KEM 算法 (NIST FIPS 203 / ML-KEM)
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512 = 11;   // ML-KEM-512 (NIST Level 1)
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768 = 12;   // ML-KEM-768 (NIST Level 3)
+  ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024 = 13;  // ML-KEM-1024 (NIST Level 5)
+
+  // 后量子混合 KEM 算法 (TLS 1.3 Hybrid NamedGroup / RFC 10024)
+  ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768 = 21;     // X25519MLKEM768 (ML-KEM-768 || X25519)
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768 = 22;  // SecP256r1MLKEM768 (P-256 || ML-KEM-768)
+  ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024 = 23; // SecP384r1MLKEM1024 (P-384 || ML-KEM-1024)
 }
 
 enum ATBUS_COMPRESSION_ALGORITHM_TYPE {
@@ -133,6 +143,10 @@ message crypto_handshake_data {
   // golang 标准库接口不支持生成 TLS 1.2 ECDHE ServerKeyExchange 结构
   // 为了兼容性我们采用 ATBUS_CRYPTO_KEY_EXCHANGE_TYPE 字段标识密钥交换类型，两边配置一致
   // 要求跨语言、跨加密库时需要保证算法都受到支持。
+  // 对于 ECDH 算法：请求和响应均携带双方公钥。
+  // 对于 ML-KEM / 混合 ML-KEM 算法（TLS 1.3 KeyShareEntry 风格复用）：
+  //   - 发起方(客户端)请求携带封装公钥 (encapsulation key, ek；混合算法按 RFC 10024 拼接)
+  //   - 响应方(服务端)回包携带封装密文 (ciphertext, ct；混合算法按 RFC 10024 拼接)
   // 密钥生成算法:
   //   - ATBUS_CRYPTO_KDF_HKDF_SHA256 -> HKDF(sha256(), shared_secret, nil, nil)
   //   - 内容: [KEY][IV]

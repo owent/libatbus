@@ -5,7 +5,7 @@ This is the canonical, self-contained cross-agent guide for this repository. Kee
 This repository manages its own AI agent prompts and skills; it must not depend on a parent or sibling repository guide.
 
 **libatbus** is a high-performance asynchronous, tree-structured message bus with TCP, memory/shared-memory channels,
-ECDH-based encryption, compression, and topology-aware routing.
+ECDH/ML-KEM-based encryption, compression, and topology-aware routing.
 
 - **Repository**: <https://github.com/atframework/libatbus>
 - **Languages**: C++ (C++17 required, C++17/C++20/C++23 features used when available)
@@ -94,7 +94,7 @@ Read the matching `.agents/skills/*/SKILL.md` before specialized work:
 | `change-workflow` | Diagnosing defects or delivering nontrivial/high-risk changes with a reviewable contract |
 | `build` | Configuring or building with CMake |
 | `testing` | Running or writing private test-framework cases |
-| `libatbus-protocol-crypto` | Working on protocol transport, ECDH, ciphers, compression, framing, or auth |
+| `libatbus-protocol-crypto` | Working on protocol transport, ECDH/ML-KEM, ciphers, compression, framing, or auth |
 | `ai-agent-maintenance` | Auditing or optimizing AI agent prompts, bridge files, and skills |
 | `shell-tooling` | Running terminal commands, choosing modern CLI tools, or writing/debugging PowerShell |
 

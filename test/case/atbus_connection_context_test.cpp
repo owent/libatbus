@@ -1605,6 +1605,14 @@ static const key_exchange_test_case kKeyExchangeTestCases[] = {
     {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1, "ecdh:P-256", "SECP256R1 (P-256)"},
     {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1, "ecdh:P-384", "SECP384R1 (P-384)"},
     {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1, "ecdh:P-521", "SECP521R1 (P-521)"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512", "ML-KEM-512"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "kem:ml-kem-768", "ML-KEM-768"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024, "kem:ml-kem-1024", "ML-KEM-1024"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "kem:x25519mlkem768", "X25519MLKEM768"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768, "kem:secp256r1mlkem768",
+     "SecP256r1MLKEM768"},
+    {atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "kem:secp384r1mlkem1024",
+     "SecP384r1MLKEM1024"},
 };
 
 // Define all encryption algorithms with their cipher names
@@ -2515,6 +2523,166 @@ CASE_TEST(atbus_connection_context, key_renegotiation_flow) {
   }
 
   CASE_MSG_INFO() << "Key renegotiation test PASSED" << '\n';
+}
+
+// Test ML-KEM / Hybrid ML-KEM method-mismatch guard, renegotiation, and error boundaries
+CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
+  ensure_openssl_initialized();
+
+  namespace protocol = atframework::atbus::protocol;
+  if (!is_cipher_algorithm_available("aes-256-gcm")) {
+    CASE_MSG_INFO() << "AES-256-GCM not available, skipping KEM renegotiation test" << '\n';
+    return;
+  }
+
+  // 1. Mismatched dh::method_t must safely fall back to ATBUS_CRYPTO_KEY_EXCHANGE_NONE
+  auto ecdh_ctx = create_test_dh_context("ecdh:X25519");
+  auto kem768_ctx = create_test_dh_context("kem:ml-kem-768");
+  if (ecdh_ctx) {
+    auto bad_kem = atfw::atbus::connection_context::create(protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, ecdh_ctx);
+    CASE_EXPECT_EQ(protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE, bad_kem->get_crypto_key_exchange_algorithm());
+  }
+  if (kem768_ctx) {
+    auto bad_ecdh = atfw::atbus::connection_context::create(protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519, kem768_ctx);
+    CASE_EXPECT_EQ(protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE, bad_ecdh->get_crypto_key_exchange_algorithm());
+  }
+
+  const key_exchange_test_case kem_targets[] = {
+      {protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "kem:ml-kem-768", "ML-KEM-768"},
+      {protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "kem:x25519mlkem768", "X25519MLKEM768"},
+  };
+  const std::vector<protocol::ATBUS_CRYPTO_ALGORITHM_TYPE> supported_algorithms = {
+      protocol::ATBUS_CRYPTO_ALGORITHM_AES_256_GCM,
+  };
+
+  atfw::atbus::random_engine_t random_engine;
+  random_engine.init_seed(0x20260768ULL);
+  ::google::protobuf::ArenaOptions arena_options;
+
+  for (const auto& target : kem_targets) {
+    auto shared_ctx = create_test_dh_context(target.dh_curve_name);
+    if (!shared_ctx) {
+      CASE_MSG_INFO() << "KEM " << target.name << " not supported by active backend, skipping" << '\n';
+      continue;
+    }
+
+    auto client_ctx = atfw::atbus::connection_context::create(target.type, shared_ctx);
+    auto server_ctx = atfw::atbus::connection_context::create(target.type, shared_ctx);
+    CASE_EXPECT_EQ(target.type, client_ctx->get_crypto_key_exchange_algorithm());
+    CASE_EXPECT_EQ(target.type, server_ctx->get_crypto_key_exchange_algorithm());
+
+    // Initial handshake + renegotiation round
+    for (int round = 0; round < 2; ++round) {
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, client_ctx->handshake_generate_self_key(0));
+      protocol::crypto_handshake_data client_hello;
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     client_ctx->handshake_write_self_public_key(client_hello, supported_algorithms));
+      CASE_EXPECT_FALSE(client_hello.public_key().empty());
+
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, server_ctx->handshake_generate_self_key(client_hello.sequence()));
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     server_ctx->handshake_read_peer_key(client_hello, supported_algorithms, true));
+
+      protocol::crypto_handshake_data server_hello;
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     server_ctx->handshake_write_self_public_key(server_hello, supported_algorithms));
+      CASE_EXPECT_FALSE(server_hello.public_key().empty());
+      CASE_EXPECT_NE(client_hello.public_key(), server_hello.public_key());
+
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     client_ctx->handshake_read_peer_key(server_hello, supported_algorithms, false));
+      server_ctx->confirm_handshake(server_hello.sequence());
+
+      // Verify bidirectional encrypted roundtrip
+      atfw::atbus::message send_msg(arena_options);
+      send_msg.mutable_body().mutable_data_transform_req()->set_content(std::string("kem-round-") +
+                                                                        std::to_string(round));
+      auto packed = client_ctx->pack_message(send_msg, protocol::ATBUS_PROTOCOL_VERSION, random_engine, 1024 * 1024);
+      CASE_EXPECT_TRUE(packed.is_success());
+      if (packed.is_success()) {
+        auto* buffer = packed.get_success();
+        atfw::atbus::message recv_msg(arena_options);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                       server_ctx->unpack_message(
+                           recv_msg, gsl::span<const unsigned char>(buffer->data(), buffer->used()), 1024 * 1024));
+        CASE_EXPECT_EQ(std::string("kem-round-") + std::to_string(round),
+                       recv_msg.get_body()->data_transform_req().content());
+      }
+    }
+
+    // Error boundary 1: truncated client ek fails encapsulation
+    {
+      auto bad_server = atfw::atbus::connection_context::create(target.type, shared_ctx);
+      protocol::crypto_handshake_data bad_client_hello;
+      bad_client_hello.set_sequence(9901);
+      bad_client_hello.set_type(target.type);
+      bad_client_hello.add_kdf_type(protocol::ATBUS_CRYPTO_KDF_HKDF_SHA256);
+      bad_client_hello.add_algorithms(protocol::ATBUS_CRYPTO_ALGORITHM_AES_256_GCM);
+      bad_client_hello.set_public_key("too-short-ek");
+
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, bad_server->handshake_generate_self_key(bad_client_hello.sequence()));
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET,
+                     bad_server->handshake_read_peer_key(bad_client_hello, supported_algorithms, true));
+    }
+
+    // Error boundary 2: truncated server ciphertext fails decapsulation
+    {
+      auto bad_client = atfw::atbus::connection_context::create(target.type, shared_ctx);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, bad_client->handshake_generate_self_key(0));
+      protocol::crypto_handshake_data client_hello;
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     bad_client->handshake_write_self_public_key(client_hello, supported_algorithms));
+
+      protocol::crypto_handshake_data bad_server_hello;
+      bad_server_hello.set_sequence(client_hello.sequence());
+      bad_server_hello.set_type(target.type);
+      bad_server_hello.add_kdf_type(protocol::ATBUS_CRYPTO_KDF_HKDF_SHA256);
+      bad_server_hello.add_algorithms(protocol::ATBUS_CRYPTO_ALGORITHM_AES_256_GCM);
+      bad_server_hello.set_public_key("too-short-ct");
+
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET,
+                     bad_client->handshake_read_peer_key(bad_server_hello, supported_algorithms, false));
+    }
+
+    // Error boundary 3: tampered valid-length server ciphertext yields mismatched keys (AEAD decrypt fails)
+    {
+      auto tampered_client = atfw::atbus::connection_context::create(target.type, shared_ctx);
+      auto honest_server = atfw::atbus::connection_context::create(target.type, shared_ctx);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, tampered_client->handshake_generate_self_key(0));
+      protocol::crypto_handshake_data client_hello;
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     tampered_client->handshake_write_self_public_key(client_hello, supported_algorithms));
+
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, honest_server->handshake_generate_self_key(client_hello.sequence()));
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     honest_server->handshake_read_peer_key(client_hello, supported_algorithms, true));
+      protocol::crypto_handshake_data server_hello;
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
+                     honest_server->handshake_write_self_public_key(server_hello, supported_algorithms));
+
+      // Flip a bit in the ciphertext
+      std::string corrupted_ct = server_hello.public_key();
+      corrupted_ct[0] = static_cast<char>(static_cast<unsigned char>(corrupted_ct[0]) ^ 0xFF);
+      server_hello.set_public_key(corrupted_ct);
+
+      int client_res = tampered_client->handshake_read_peer_key(server_hello, supported_algorithms, false);
+      if (client_res == EN_ATBUS_ERR_SUCCESS) {
+        // FIPS 203 implicit rejection derived a pseudo-random secret; AEAD decrypt MUST fail!
+        atfw::atbus::message server_msg(arena_options);
+        server_msg.mutable_body().mutable_data_transform_rsp()->set_content("secret-payload");
+        auto packed =
+            honest_server->pack_message(server_msg, protocol::ATBUS_PROTOCOL_VERSION, random_engine, 1024 * 1024);
+        CASE_EXPECT_TRUE(packed.is_success());
+        if (packed.is_success()) {
+          auto* buffer = packed.get_success();
+          atfw::atbus::message recv_msg(arena_options);
+          CASE_EXPECT_EQ(EN_ATBUS_ERR_CRYPTO_DECRYPT,
+                         tampered_client->unpack_message(
+                             recv_msg, gsl::span<const unsigned char>(buffer->data(), buffer->used()), 1024 * 1024));
+        }
+      }
+    }
+  }
 }
 
 #endif  // CRYPTO_DH_ENABLED

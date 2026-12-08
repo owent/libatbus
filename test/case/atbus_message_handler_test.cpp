@@ -106,6 +106,25 @@ CASE_TEST(atbus_message_handler, make_access_data_plaintext_crypto_different_key
                                                       bus_id, static_cast<int>(hd.type()), public_key_hash);
     CASE_EXPECT_EQ(expected, plaintext);
   }
+
+  // Test with ML-KEM-768 and X25519MLKEM768 (pure & hybrid PQC)
+  const ::atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE kem_types[] = {
+      ::atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768,
+      ::atframework::atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768,
+  };
+  for (auto kem_type : kem_types) {
+    ::atframework::atbus::protocol::crypto_handshake_data hd;
+    hd.set_type(kem_type);
+    hd.set_public_key(std::string(1184, '\x5a'));
+
+    std::string plaintext = atbus::message_handler::make_access_data_plaintext(bus_id, ad, hd);
+
+    std::string public_key_hash = atfw::util::hash::sha::hash_to_hex(atfw::util::hash::sha::EN_ALGORITHM_SHA256,
+                                                                     hd.public_key().data(), hd.public_key().size());
+    std::string expected = atfw::util::string::format("{}:{}-{}:{}:{}:{}", ad.timestamp(), ad.nonce1(), ad.nonce2(),
+                                                      bus_id, static_cast<int>(hd.type()), public_key_hash);
+    CASE_EXPECT_EQ(expected, plaintext);
+  }
 }
 
 // =============================================================================
@@ -539,4 +558,3 @@ CASE_TEST(atbus_message_handler, integration_deterministic_output) {
   std::string plaintext2 = atbus::message_handler::make_access_data_plaintext(bus_id, ad2, hd);
   CASE_EXPECT_EQ(plaintext1, plaintext2);
 }
-
