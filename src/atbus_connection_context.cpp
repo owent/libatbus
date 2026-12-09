@@ -1042,7 +1042,8 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
     for (char *aad_next_int = crypto_info->mutable_aad()->data();
          aad_next_int + kRandomUnit <= crypto_info->aad().data() + crypto_info->aad().size();
          aad_next_int += kRandomUnit) {
-      *reinterpret_cast<random_unit_type *>(aad_next_int) = random_engine.random();
+      random_unit_type rand_val = random_engine.random();
+      memcpy(aad_next_int, &rand_val, kRandomUnit);
     }
     size_t body_at_least_size = body_data_span.size() + crypto_info->aad().size() + send_cipher_->get_block_size() +
                                 send_cipher_->get_tag_size();

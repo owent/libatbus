@@ -124,7 +124,7 @@ elif [[ "$1" == "coverage" ]]; then
   lcov --remove coverage-full.info \
     '*/sample/*' '*/test/*' '*/tools/*' '*/third_party/*' \
     --output-file coverage.info --ignore-errors unused
-elif [[ "$1" == "asan" ]]; then
+elif [[ "$1" == "asan" ]] || [[ "$1" == "asan.prepare" ]] || [[ "$1" == "asan.test" ]]; then
   CONFIGURATION=RelWithDebInfo
   ASAN_CC="${USE_CC:-clang}"
   ASAN_SSL_TAG="${USE_SSL:-openssl}"
@@ -151,32 +151,36 @@ elif [[ "$1" == "asan" ]]; then
   ASAN_COMPILE_FLAGS="-fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
   ASAN_LINK_FLAGS="-fsanitize=address -fsanitize=undefined"
 
-  # Stage 1: prepare third-party libraries cleanly (reused from cache when available).
-  bash cmake_dev.sh -lus -b $CONFIGURATION -r build_jobs_asan_prepare -c "$ASAN_CC" -- "${ASAN_COMMON_OPTIONS[@]}"
+  if [[ "$1" == "asan" ]] || [[ "$1" == "asan.prepare" ]]; then
+    # Stage 1: prepare third-party libraries cleanly (reused from cache when available).
+    bash cmake_dev.sh -lus -b $CONFIGURATION -r build_jobs_asan_prepare -c "$ASAN_CC" -- "${ASAN_COMMON_OPTIONS[@]}"
+  fi
 
-  # Stage 2: configure and build libatbus and tests/samples/tools with ASan (including LSan) and UBSan.
-  bash cmake_dev.sh -lus -b $CONFIGURATION -r build_jobs_asan -c "$ASAN_CC" -- "${ASAN_COMMON_OPTIONS[@]}" \
-    "-DCMAKE_C_FLAGS=$ASAN_COMPILE_FLAGS" \
-    "-DCMAKE_CXX_FLAGS=$ASAN_COMPILE_FLAGS" \
-    "-DCMAKE_EXE_LINKER_FLAGS=$ASAN_LINK_FLAGS" \
-    "-DCMAKE_SHARED_LINKER_FLAGS=$ASAN_LINK_FLAGS"
+  if [[ "$1" == "asan" ]] || [[ "$1" == "asan.test" ]]; then
+    # Stage 2: configure and build libatbus and tests/samples/tools with ASan (including LSan) and UBSan.
+    bash cmake_dev.sh -lus -b $CONFIGURATION -r build_jobs_asan -c "$ASAN_CC" -- "${ASAN_COMMON_OPTIONS[@]}" \
+      "-DCMAKE_C_FLAGS=$ASAN_COMPILE_FLAGS" \
+      "-DCMAKE_CXX_FLAGS=$ASAN_COMPILE_FLAGS" \
+      "-DCMAKE_EXE_LINKER_FLAGS=$ASAN_LINK_FLAGS" \
+      "-DCMAKE_SHARED_LINKER_FLAGS=$ASAN_LINK_FLAGS"
 
-  cd build_jobs_asan
-  cmake --build . -j --config $CONFIGURATION || cmake --build . --config $CONFIGURATION
+    cd build_jobs_asan
+    cmake --build . -j --config $CONFIGURATION || cmake --build . --config $CONFIGURATION
 
-  for THIRD_PARTY_LIB_DIR in "$ASAN_THIRD_PARTY_INSTALL_DIR/lib" "$ASAN_THIRD_PARTY_INSTALL_DIR/lib64"; do
-    if [[ -d "$THIRD_PARTY_LIB_DIR" ]]; then
-      export LD_LIBRARY_PATH="$THIRD_PARTY_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    fi
-  done
+    for THIRD_PARTY_LIB_DIR in "$ASAN_THIRD_PARTY_INSTALL_DIR/lib" "$ASAN_THIRD_PARTY_INSTALL_DIR/lib64"; do
+      if [[ -d "$THIRD_PARTY_LIB_DIR" ]]; then
+        export LD_LIBRARY_PATH="$THIRD_PARTY_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      fi
+    done
 
-  setup_clang_sanitizer_runtime_env "$ASAN_CC"
+    setup_clang_sanitizer_runtime_env "$ASAN_CC"
 
-  # Disable container-overflow false positives across non-ASan prebuilt C++ third-party libraries (protobuf/abseil).
-  export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:detect_container_overflow=0"
-  export LSAN_OPTIONS="print_suppressions=0"
-  export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-  ctest -VV . -C $CONFIGURATION -L libatbus.unit_test
+    # Disable container-overflow false positives across non-ASan prebuilt C++ third-party libraries (protobuf/abseil).
+    export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:detect_container_overflow=0"
+    export LSAN_OPTIONS="print_suppressions=0"
+    export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+    ctest -VV . -C $CONFIGURATION -L libatbus.unit_test
+  fi
 elif [[ "$1" == "codeql.configure" ]]; then
   CONFIGURATION=Debug
   vcpkg install --triplet=$VCPKG_TARGET_TRIPLET fmt openssl libuv

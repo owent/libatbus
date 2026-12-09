@@ -186,8 +186,24 @@ jobs:
       - name: Generate cache key
         shell: bash
         run: git submodule > '.github/.cache-key'
-      - name: Cache packages
-        uses: actions/cache@v5
+      - name: Restore cached packages
+        id: cache-asan
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            third_party/install
+          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key') }}
+      - name: Prepare third-party packages
+        if: steps.cache-asan.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          USE_CC: ${{ matrix.cc }}
+          USE_SSL: ${{ matrix.ssl }}
+        run: |
+          bash ci/do_ci.sh asan.prepare ;
+      - name: Save cached packages
+        if: steps.cache-asan.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
         with:
           path: |
             third_party/install
@@ -198,4 +214,4 @@ jobs:
           USE_CC: ${{ matrix.cc }}
           USE_SSL: ${{ matrix.ssl }}
         run: |
-          bash ci/do_ci.sh asan ;
+          bash ci/do_ci.sh asan.test ;

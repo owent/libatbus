@@ -11,7 +11,7 @@
 
 #include "detail/libatbus_config.h"
 
-enum ATBUS_ERROR_TYPE {
+enum ATBUS_ERROR_TYPE : int {
   EN_ATBUS_ERR_SUCCESS = 0,
 
   EN_ATBUS_ERR_PARAMS = -1,
@@ -163,4 +163,3 @@ struct ATFW_UTIL_SYMBOL_VISIBLE formatter<::ATBUS_ERROR_TYPE, CharT>
 ATFRAMEWORK_UTILS_STRING_FWAPI_NAMESPACE_END
 
 #endif
-
