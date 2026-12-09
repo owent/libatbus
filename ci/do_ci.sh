@@ -148,7 +148,8 @@ elif [[ "$1" == "asan" ]] || [[ "$1" == "asan.prepare" ]] || [[ "$1" == "asan.te
     "-DATFRAMEWORK_CMAKE_TOOLSET_THIRD_PARTY_LOW_MEMORY_MODE=ON"
   )
   # Put -fsanitize=address first as a standalone flag so cmake-toolset detects the ASan target and sets runtime link flags.
-  ASAN_COMPILE_FLAGS="-fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
+  # Keep Protobuf ClassData/TcParseTable and Abseil SwissTable ABI aligned with Stage-1 non-ASan prebuilt static libraries.
+  ASAN_COMPILE_FLAGS="-fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -DPROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT -DNDEBUG_SANITIZER"
   ASAN_LINK_FLAGS="-fsanitize=address -fsanitize=undefined"
 
   if [[ "$1" == "asan" ]] || [[ "$1" == "asan.prepare" ]]; then
