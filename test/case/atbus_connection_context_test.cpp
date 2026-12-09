@@ -2568,29 +2568,60 @@ CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
 
     auto client_ctx = atfw::atbus::connection_context::create(target.type, shared_ctx);
     auto server_ctx = atfw::atbus::connection_context::create(target.type, shared_ctx);
+    CASE_EXPECT_TRUE(client_ctx != nullptr);
+    CASE_EXPECT_TRUE(server_ctx != nullptr);
+    if (!client_ctx || !server_ctx) {
+      continue;
+    }
     CASE_EXPECT_EQ(target.type, client_ctx->get_crypto_key_exchange_algorithm());
     CASE_EXPECT_EQ(target.type, server_ctx->get_crypto_key_exchange_algorithm());
+    if (client_ctx->get_crypto_key_exchange_algorithm() != target.type ||
+        server_ctx->get_crypto_key_exchange_algorithm() != target.type) {
+      continue;
+    }
 
     // Initial handshake + renegotiation round
     for (int round = 0; round < 2; ++round) {
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, client_ctx->handshake_generate_self_key(0));
-      protocol::crypto_handshake_data client_hello;
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     client_ctx->handshake_write_self_public_key(client_hello, supported_algorithms));
-      CASE_EXPECT_FALSE(client_hello.public_key().empty());
+      int step_res = client_ctx->handshake_generate_self_key(0);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
 
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, server_ctx->handshake_generate_self_key(client_hello.sequence()));
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     server_ctx->handshake_read_peer_key(client_hello, supported_algorithms, true));
+      protocol::crypto_handshake_data client_hello;
+      step_res = client_ctx->handshake_write_self_public_key(client_hello, supported_algorithms);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      CASE_EXPECT_FALSE(client_hello.public_key().empty());
+      if (EN_ATBUS_ERR_SUCCESS != step_res || client_hello.public_key().empty()) {
+        break;
+      }
+
+      step_res = server_ctx->handshake_generate_self_key(client_hello.sequence());
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
+
+      step_res = server_ctx->handshake_read_peer_key(client_hello, supported_algorithms, true);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
 
       protocol::crypto_handshake_data server_hello;
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     server_ctx->handshake_write_self_public_key(server_hello, supported_algorithms));
+      step_res = server_ctx->handshake_write_self_public_key(server_hello, supported_algorithms);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
       CASE_EXPECT_FALSE(server_hello.public_key().empty());
+      if (EN_ATBUS_ERR_SUCCESS != step_res || server_hello.public_key().empty()) {
+        break;
+      }
       CASE_EXPECT_NE(client_hello.public_key(), server_hello.public_key());
 
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     client_ctx->handshake_read_peer_key(server_hello, supported_algorithms, false));
+      step_res = client_ctx->handshake_read_peer_key(server_hello, supported_algorithms, false);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
       server_ctx->confirm_handshake(server_hello.sequence());
 
       // Verify bidirectional encrypted roundtrip
@@ -2611,8 +2642,12 @@ CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
     }
 
     // Error boundary 1: truncated client ek fails encapsulation
-    {
+    do {
       auto bad_server = atfw::atbus::connection_context::create(target.type, shared_ctx);
+      CASE_EXPECT_TRUE(bad_server != nullptr);
+      if (!bad_server) {
+        break;
+      }
       protocol::crypto_handshake_data bad_client_hello;
       bad_client_hello.set_sequence(9901);
       bad_client_hello.set_type(target.type);
@@ -2620,18 +2655,33 @@ CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
       bad_client_hello.add_algorithms(protocol::ATBUS_CRYPTO_ALGORITHM_AES_256_GCM);
       bad_client_hello.set_public_key("too-short-ek");
 
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, bad_server->handshake_generate_self_key(bad_client_hello.sequence()));
+      int step_res = bad_server->handshake_generate_self_key(bad_client_hello.sequence());
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
       CASE_EXPECT_EQ(EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET,
                      bad_server->handshake_read_peer_key(bad_client_hello, supported_algorithms, true));
-    }
+    } while (false);
 
     // Error boundary 2: truncated server ciphertext fails decapsulation
-    {
+    do {
       auto bad_client = atfw::atbus::connection_context::create(target.type, shared_ctx);
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, bad_client->handshake_generate_self_key(0));
+      CASE_EXPECT_TRUE(bad_client != nullptr);
+      if (!bad_client) {
+        break;
+      }
+      int step_res = bad_client->handshake_generate_self_key(0);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
       protocol::crypto_handshake_data client_hello;
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     bad_client->handshake_write_self_public_key(client_hello, supported_algorithms));
+      step_res = bad_client->handshake_write_self_public_key(client_hello, supported_algorithms);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
 
       protocol::crypto_handshake_data bad_server_hello;
       bad_server_hello.set_sequence(client_hello.sequence());
@@ -2642,23 +2692,48 @@ CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
 
       CASE_EXPECT_EQ(EN_ATBUS_ERR_CRYPTO_HANDSHAKE_MAKE_SECRET,
                      bad_client->handshake_read_peer_key(bad_server_hello, supported_algorithms, false));
-    }
+    } while (false);
 
     // Error boundary 3: tampered valid-length server ciphertext yields mismatched keys (AEAD decrypt fails)
-    {
+    do {
       auto tampered_client = atfw::atbus::connection_context::create(target.type, shared_ctx);
       auto honest_server = atfw::atbus::connection_context::create(target.type, shared_ctx);
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, tampered_client->handshake_generate_self_key(0));
-      protocol::crypto_handshake_data client_hello;
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     tampered_client->handshake_write_self_public_key(client_hello, supported_algorithms));
+      CASE_EXPECT_TRUE(tampered_client != nullptr);
+      CASE_EXPECT_TRUE(honest_server != nullptr);
+      if (!tampered_client || !honest_server) {
+        break;
+      }
 
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, honest_server->handshake_generate_self_key(client_hello.sequence()));
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     honest_server->handshake_read_peer_key(client_hello, supported_algorithms, true));
+      int step_res = tampered_client->handshake_generate_self_key(0);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
+      protocol::crypto_handshake_data client_hello;
+      step_res = tampered_client->handshake_write_self_public_key(client_hello, supported_algorithms);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      CASE_EXPECT_FALSE(client_hello.public_key().empty());
+      if (EN_ATBUS_ERR_SUCCESS != step_res || client_hello.public_key().empty()) {
+        break;
+      }
+
+      step_res = honest_server->handshake_generate_self_key(client_hello.sequence());
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
+      step_res = honest_server->handshake_read_peer_key(client_hello, supported_algorithms, true);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      if (EN_ATBUS_ERR_SUCCESS != step_res) {
+        break;
+      }
       protocol::crypto_handshake_data server_hello;
-      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS,
-                     honest_server->handshake_write_self_public_key(server_hello, supported_algorithms));
+      step_res = honest_server->handshake_write_self_public_key(server_hello, supported_algorithms);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, step_res);
+      CASE_EXPECT_FALSE(server_hello.public_key().empty());
+      if (EN_ATBUS_ERR_SUCCESS != step_res || server_hello.public_key().empty()) {
+        break;
+      }
 
       // Flip a bit in the ciphertext
       std::string corrupted_ct = server_hello.public_key();
@@ -2681,7 +2756,7 @@ CASE_TEST(atbus_connection_context, kem_handshake_renegotiation_and_errors) {
                              recv_msg, gsl::span<const unsigned char>(buffer->data(), buffer->used()), 1024 * 1024));
         }
       }
-    }
+    } while (false);
   }
 }
 
