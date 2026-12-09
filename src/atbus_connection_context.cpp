@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -1089,8 +1090,17 @@ ATBUS_MACRO_API connection_context::buffer_result_t connection_context::pack_mes
       return buffer_result_t::make_error(EN_ATBUS_ERR_PACK);
     }
 
-    if (send_cipher_->encrypt(body_data_span.data(), body_data_span.size(),
-                              final_buffer.data() + head_vint_size + head_size, &body_at_least_size) < 0) {
+    unsigned char *cipher_output = final_buffer.data() + head_vint_size + head_size;
+    if (crypto_algorithm == protocol::ATBUS_CRYPTO_ALGORITHM_XXTEA &&
+        (reinterpret_cast<uintptr_t>(cipher_output) & (sizeof(uint32_t) - 1)) != 0) {
+      static_buffer_block aligned_cipher_buffer = _allocate_temporary_buffer_block(body_at_least_size);
+      if (send_cipher_->encrypt(body_data_span.data(), body_data_span.size(), aligned_cipher_buffer.data(),
+                                &body_at_least_size) < 0) {
+        return buffer_result_t::make_error(EN_ATBUS_ERR_CRYPTO_ENCRYPT);
+      }
+      memcpy(cipher_output, aligned_cipher_buffer.data(), body_at_least_size);
+    } else if (send_cipher_->encrypt(body_data_span.data(), body_data_span.size(), cipher_output, &body_at_least_size) <
+               0) {
       return buffer_result_t::make_error(EN_ATBUS_ERR_CRYPTO_ENCRYPT);
     }
     final_buffer.set_used(head_vint_size + head_size + body_at_least_size);
