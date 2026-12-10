@@ -223,7 +223,8 @@ message ping_data {
 // Each peer advertises its own receive limits.
 // The presence of this message is required on an AUDP registration.
 message audp_transport_parameters {
-  uint32 flags = 1;                 // bit 0: reliable, bit 1: allow out-of-order; other bits must be zero.
+  // Zero is reliable and ordered. Bit 0 selects unreliable delivery, bit 1 allows out-of-order delivery.
+  uint32 flags = 1;                 // All remaining bits must be zero.
   uint32 max_udp = 2;               // complete UDP payload, in bytes (1200..8972)
   uint32 max_block = 3;             // maximum encoded application message, in bytes
   uint32 rx_bytes = 4;              // application reassembly credit, in encoded bytes
@@ -237,7 +238,7 @@ message audp_long_header {
   bytes destination_cid = 1;        // Exactly 16 bytes; all zero only on the client's first flight.
   bytes source_cid = 2;             // Exactly 16 bytes; the all-zero CID is invalid.
   bytes attempt_nonce = 3;          // Fresh 16-byte client value per attempt.
-  optional fixed32 packet_number = 4;  // Required. First flights use 0; subsequent long packets start at 1. Never wraps.
+  fixed32 packet_number = 4;       // Absent means 0, reserved for first flights. Subsequent long packets start at 1.
 }
 
 message audp_fragment {
@@ -268,7 +269,7 @@ message audp_symbol {
 }
 
 message audp_data {
-  optional fixed32 sid = 1;         // Always present. Zero excludes the symbol from XOR.
+  fixed32 sid = 1;                  // Absent or zero excludes the symbol from XOR.
   bytes symbol = 2;                 // Exact serialization of audp_symbol, retained for XOR.
   audp_ack ack = 3;                 // Optional piggyback.
 }
