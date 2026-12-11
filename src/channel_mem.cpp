@@ -21,10 +21,11 @@
 #  include <type_traits>
 #endif
 
+#include <xxhash.h>
+
 #include "lock/atomic_int_type.h"
 #include "lock/spin_lock.h"
 
-#include "algorithm/murmur_hash.h"
 #include "common/string_oprs.h"
 #include "config/compile_optimize.h"
 
@@ -33,7 +34,7 @@
 #include "detail/libatbus_channel_types.h"
 
 #define MEM_CHANNEL_NAME "ATBUSMEM"
-#define MEM_CHANNEL_VERSION 2
+#define MEM_CHANNEL_VERSION 3
 
 #if (defined(__cplusplus) && __cplusplus >= 201103L) || (defined(_MSC_VER) && _MSC_VER >= 1800)
 // 对齐单位的大小必须是2的N次方
@@ -42,29 +43,6 @@ static_assert(0 == (ATBUS_MACRO_DATA_ALIGN_SIZE & (ATBUS_MACRO_DATA_ALIGN_SIZE -
 
 ATBUS_MACRO_NAMESPACE_BEGIN
 namespace channel {
-
-namespace detail {
-template <bool is_hash64>
-struct hash_factor;
-
-template <>
-struct hash_factor<false> {
-  static uint32_t hash(uint32_t seed, const void *s, size_t l) {
-    return atfw::util::hash::murmur_hash3_x86_32(s, static_cast<int>(l), seed);
-    // CRC算法性能太差，包长度也不太可能超过2GB
-    // return atbus::detail::crc32(crc, static_cast<const unsigned char *>(s), l);
-  }
-};
-
-template <>
-struct hash_factor<true> {
-  static uint64_t hash(uint64_t seed, const void *s, size_t l) {
-    return atfw::util::hash::murmur_hash3_x86_32(s, static_cast<int>(l), static_cast<uint32_t>(seed));
-    // CRC算法性能太差，包长度也不太可能超过2GB
-    // return atbus::detail::crc64(crc, static_cast<const unsigned char *>(s), l);
-  }
-};
-}  // namespace detail
 
 #ifdef _MSC_VER
 __pragma(pack(push, 1))
@@ -425,10 +403,7 @@ static inline size_t mem_calc_node_num(mem_channel *channel, size_t len) {
  * @param len 数据长度
  * @note Hash 快速校验
  */
-static inline uint64_t mem_fast_check(const void *src, size_t len) {
-  return detail::hash_factor<true>::hash(0, src, len);
-  // return static_cast<uint64_t>(detail::hash_factor<sizeof(uint64_t) >= sizeof(uint64_t)>::hash(0, src, len));
-}
+static inline uint64_t mem_fast_check(const void *src, size_t len) { return XXH3_64bits(src, len); }
 
 }  // namespace
 

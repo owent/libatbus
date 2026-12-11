@@ -326,7 +326,7 @@ CASE_TEST(channel, shm_attach_with_invalid_version) {
   CASE_EXPECT_NE(nullptr, channel);
 #  endif
 
-  CASE_EXPECT_EQ(2, shm_info_get_version(channel));
+  CASE_EXPECT_EQ(3, shm_info_get_version(channel));
   CASE_EXPECT_EQ(0, shm_info_get_version(nullptr));
 
   (*reinterpret_cast<uint16_t *>(reinterpret_cast<unsigned char *>(channel) + 16)) = 1;

@@ -43,10 +43,12 @@ CASE_TEST(channel, mem_attach_with_invalid_version) {
   CASE_EXPECT_EQ(0, mem_init(buffer, buffer_len, &channel, nullptr));
   CASE_EXPECT_NE(nullptr, channel);
 
-  CASE_EXPECT_EQ(2, mem_info_get_version(channel));
+  CASE_EXPECT_EQ(3, mem_info_get_version(channel));
   CASE_EXPECT_EQ(0, mem_info_get_version(nullptr));
 
   (*reinterpret_cast<uint16_t *>(buffer + 16)) = 1;
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_CHANNEL_UNSUPPORTED_VERSION, mem_attach(buffer, buffer_len, &channel, nullptr));
+  (*reinterpret_cast<uint16_t *>(buffer + 16)) = 2;
   CASE_EXPECT_EQ(EN_ATBUS_ERR_CHANNEL_UNSUPPORTED_VERSION, mem_attach(buffer, buffer_len, &channel, nullptr));
 
   delete[] buffer;

@@ -75,6 +75,14 @@ endif()
 get_filename_component(INCLUDE_INSTALL_DIR "${ATFRAMEWORK_INSTALL_INCLUDEDIR}" NAME)
 get_filename_component(CMAKE_INSTALL_LIBDIR "${ATFRAMEWORK_INSTALL_LIBDIR}" NAME)
 
+# Static consumers also need the private xxHash target. Keep a relocatable package search hint.
+set(LIBATBUS_PACKAGE_XXHASH_HINT "")
+if(xxHash_DIR AND IS_DIRECTORY "${xxHash_DIR}")
+  get_filename_component(LIBATBUS_PACKAGE_CONFIG_DIR "${ATFRAMEWORK_INSTALL_CMAKEDIR}" ABSOLUTE BASE_DIR
+                         "${CMAKE_INSTALL_PREFIX}")
+  file(RELATIVE_PATH LIBATBUS_PACKAGE_XXHASH_HINT "${LIBATBUS_PACKAGE_CONFIG_DIR}" "${xxHash_DIR}")
+endif()
+
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src")
 
 if(PROJECT_ENABLE_SAMPLE)

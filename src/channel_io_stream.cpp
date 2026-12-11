@@ -29,14 +29,14 @@
 #  include <sys/un.h>
 #endif
 
+#include <xxhash.h>
+
 #include "common/file_system.h"
 #include "common/string_oprs.h"
 #include "config/compile_optimize.h"
 #include "config/compiler_features.h"
 #include "memory/rc_ptr.h"
 #include "std/explicit_declare.h"
-
-#include "algorithm/murmur_hash.h"
 
 #include "atbus_node.h"
 #include "detail/buffer.h"
@@ -90,6 +90,11 @@ static_assert(kMessageTlsMergeBufferLen > (3 * ATBUS_MACRO_DATA_SMALL_SIZE) + kM
 
 static_assert(ATBUS_MACRO_MESSAGE_LIMIT > kMessageTlsMergeBufferLen + (2 * ATBUS_MACRO_DATA_SMALL_SIZE),
               "ATBUS_MACRO_MESSAGE_LIMIT is too small to merge small messages");
+
+static uint32_t io_stream_fast_check(const void *data, size_t size) {
+  // Protocol v6 stores the low 32 bits of XXH3-64 in the four-byte frame checksum.
+  return static_cast<uint32_t>(XXH3_64bits(data, size));
+}
 
 #if !__ATFW_LIBATBUS_BINARY_CAN_USE_STD_ENDIAN_IF_CONSTEXPR
 constexpr static inline bool __is_little_endian_fallback() {
@@ -693,8 +698,7 @@ static void io_stream_on_recv_read_fn(uv_stream_t *stream, ssize_t nread, const 
       // 如果读取vint成功，判定是否有小数据包。并对小数据包直接回调
       if (buff_left_len >= sizeof(uint32_t) + vint_len + msg_len) {
         channel->error_code = 0;
-        uint32_t check_hash = atfw::util::hash::murmur_hash3_x86_32(buff_start + sizeof(uint32_t) + vint_len,
-                                                                    static_cast<int>(msg_len), 0);
+        uint32_t check_hash = io_stream_fast_check(buff_start + sizeof(uint32_t) + vint_len, msg_len);
         uint32_t expect_hash = __read_uint32_little_endian(buff_start);
         ATBUS_ERROR_TYPE errcode = EN_ATBUS_ERR_SUCCESS;
         if (check_hash != expect_hash) {
@@ -763,10 +767,10 @@ static void io_stream_on_recv_read_fn(uv_stream_t *stream, ssize_t nread, const 
     data = ::atframework::atbus::detail::fn::buffer_prev(data, sread);
 
     // 32位Hash校验和
-    uint32_t check_hash = atfw::util::hash::murmur_hash3_x86_32(
-        reinterpret_cast<unsigned char *>(data) + sizeof(uint32_t), static_cast<int>(sread - sizeof(uint32_t)), 0);
-    uint32_t expect_hash = __read_uint32_little_endian(reinterpret_cast<const unsigned char *>(data));
     size_t msg_len = sread - sizeof(uint32_t);  // - hash32 header
+    uint32_t check_hash =
+        io_stream_fast_check(reinterpret_cast<const unsigned char *>(data) + sizeof(uint32_t), msg_len);
+    uint32_t expect_hash = __read_uint32_little_endian(reinterpret_cast<const unsigned char *>(data));
 
     ATBUS_ERROR_TYPE errcode = EN_ATBUS_ERR_SUCCESS;
     if (check_hash != expect_hash) {
@@ -2177,9 +2181,7 @@ int io_stream_send(io_stream_connection *connection, const void *buf, size_t len
     buff_start += sizeof(uv_write_t);
 
     // 32bits hash
-    uint32_t hash32 =
-        atfw::util::hash::murmur_hash3_x86_32(reinterpret_cast<const char *>(buf), static_cast<int>(len), 0);
-    __write_uint32_little_endian(buff_start, hash32);
+    __write_uint32_little_endian(buff_start, io_stream_fast_check(buf, len));
 
     // vint
     memcpy(buff_start + sizeof(uint32_t), vint, vint_len);
