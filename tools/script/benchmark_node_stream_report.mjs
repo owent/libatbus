@@ -133,6 +133,8 @@ const COMPRESS_SETS = [
   { key: 'lz4-default', algo: 'lz4', level: 'default', label: 'lz4@default' },
   { key: 'zstd-default', algo: 'zstd', level: 'default', label: 'zstd@default' },
   { key: 'zstd-high-ratio', algo: 'zstd', level: 'high-ratio', label: 'zstd@high-ratio' },
+  // snappy has a single configuration: every level maps to it, so the matrix uses "default"
+  { key: 'snappy-default', algo: 'snappy', level: 'default', label: 'snappy@default' },
 ];
 // combined crypto+compression groups (AEAD-safe cryptos only)
 const COMBINED_CRYPTOS = ['aes-128-gcm', 'aes-256-gcm', 'chacha20-poly1305-ietf'];
@@ -353,7 +355,7 @@ try {
 const PALETTE = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272'];
 
 // All crypto x compression combinations of one platform share a single figure, throughput
-// and QPS apart. Three cues tell the 22 lines apart:
+// and QPS apart. Three cues tell the 26 lines apart:
 //   colour = compression (the lines stratify by compression first)
 //   stroke = crypto family (solid none, dashed AES-GCM, dotted chacha20, dash-dot chacha20-poly1305-ietf)
 //   marker = the single algorithm (the three AES key lengths share one stroke)
@@ -363,6 +365,7 @@ const COMP_COLORS = {
   'lz4-default': '#3ba272',
   'zstd-default': '#fc8452',
   'zstd-high-ratio': '#ee6666',
+  'snappy-default': '#9a60b4',
 };
 const CRYPTO_STYLE = {
   none: { stroke: 'solid', marker: 'circle' },

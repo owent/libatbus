@@ -8,7 +8,7 @@
 # Combo layout (per size):
 #   1. crypto dimension: 6 crypto algorithms with compression=none
 #   2. compression dimension: 5 compression presets with crypto=none
-#   3. combined dimension: 4 compression presets x 3 AEAD-safe crypto algorithms
+#   3. combined dimension: 5 compression presets x 3 AEAD-safe crypto algorithms
 # The receiver is started in the background; the sender floods until the duration
 # elapses and both processes write JSON reports into the combo directory.
 
@@ -40,7 +40,8 @@ $Compressions = @(
   @{ comp = "lz4"; level = "fast" },
   @{ comp = "lz4"; level = "default" },
   @{ comp = "zstd"; level = "default" },
-  @{ comp = "zstd"; level = "high-ratio" }
+  @{ comp = "zstd"; level = "high-ratio" },
+  @{ comp = "snappy"; level = "default" }
 )
 $CombinedCryptos = @("aes-128-gcm", "aes-256-gcm", "chacha20-poly1305-ietf")
 $Sizes = @(200, 1024, 8192, 65536, 307200)

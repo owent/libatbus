@@ -17,7 +17,7 @@
 # Combo layout (per size):
 #   1. crypto dimension: 6 crypto algorithms with compression=none
 #   2. compression dimension: 5 compression presets with crypto=none
-#   3. combined dimension: 4 compression presets x 3 AEAD-safe crypto algorithms
+#   3. combined dimension: 5 compression presets x 3 AEAD-safe crypto algorithms
 # The receiver is started in the background; the sender floods until the duration
 # elapses and both processes write JSON reports into the combo directory.
 
@@ -48,7 +48,7 @@ fi
 SEND_LISTEN_ADDR="${ADDR%:*}:$(( ${ADDR##*:} + 1 ))"
 
 CRYPTOS=(none aes-128-gcm aes-192-gcm aes-256-gcm chacha20 chacha20-poly1305-ietf)
-COMPRESSIONS=("lz4 fast" "lz4 default" "zstd default" "zstd high-ratio")
+COMPRESSIONS=("lz4 fast" "lz4 default" "zstd default" "zstd high-ratio" "snappy default")
 COMBINED_CRYPTOS=(aes-128-gcm aes-256-gcm chacha20-poly1305-ietf)
 SIZES=(200 1024 8192 65536 307200)
 

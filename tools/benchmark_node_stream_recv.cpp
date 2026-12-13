@@ -10,7 +10,7 @@
 //
 // usage: benchmark_node_stream_recv <listen_addr> <bus_id> [options]
 //   --crypto=<none|aes-128-gcm|aes-192-gcm|aes-256-gcm|chacha20|chacha20-poly1305-ietf>
-//   --compression=<none|lz4|zstd>
+//   --compression=<none|lz4|zstd|snappy>
 //   --level=<fast|low-cpu|balanced|high-ratio|max-ratio>  (unified compression level, default balanced)
 //   --payload-size=<bytes>                                (expected message size, integrity check only)
 //   --backlog=<n>                                         (listen backlog; must cover the number of clients
@@ -172,6 +172,8 @@ bool setup_compression(atbus::node::conf_t& node_conf) {
     node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_LZ4);
   } else if (conf.compression == "zstd") {
     node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_ZSTD);
+  } else if (conf.compression == "snappy") {
+    node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_SNAPPY);
   } else {
     return false;
   }

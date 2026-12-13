@@ -8,7 +8,7 @@
 //
 // usage: benchmark_node_stream_send <connect_addr> <bus_id> <target_id> <payload_size> <duration_sec> [options]
 //   --crypto=<none|aes-128-gcm|aes-192-gcm|aes-256-gcm|chacha20|chacha20-poly1305-ietf>
-//   --compression=<none|lz4|zstd>
+//   --compression=<none|lz4|zstd|snappy>
 //   --level=<fast|low-cpu|balanced|high-ratio|max-ratio>  (unified compression level, default balanced)
 //   --json=<output file>                                  (default: stdout)
 //   --listen=<addr>                                       (listen here as well, so the peer's connect-back
@@ -162,6 +162,8 @@ bool setup_compression(atbus::node::conf_t& node_conf) {
     node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_LZ4);
   } else if (conf.compression == "zstd") {
     node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_ZSTD);
+  } else if (conf.compression == "snappy") {
+    node_conf.compression_allow_algorithms.push_back(protocol::ATBUS_COMPRESSION_ALGORITHM_SNAPPY);
   } else {
     return false;
   }
@@ -198,6 +200,8 @@ bool measure_compression_ratio(size_t& compressed_size) {
     algo = ::atfw::util::compression::algorithm_t::kLz4;
   } else if (conf.compression == "zstd") {
     algo = ::atfw::util::compression::algorithm_t::kZstd;
+  } else if (conf.compression == "snappy") {
+    algo = ::atfw::util::compression::algorithm_t::kSnappy;
   } else {
     return false;
   }

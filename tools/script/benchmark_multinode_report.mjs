@@ -98,6 +98,10 @@ const COMBOS = [
   { key: 'aes-128-gcm__zstd-high-ratio', crypto: 'aes-128-gcm', comp: 'zstd', level: 'high-ratio', label: 'zstd@high-ratio + aes-128-gcm' },
   { key: 'aes-256-gcm__zstd-high-ratio', crypto: 'aes-256-gcm', comp: 'zstd', level: 'high-ratio', label: 'zstd@high-ratio + aes-256-gcm' },
   { key: 'chacha20-poly1305-ietf__zstd-high-ratio', crypto: 'chacha20-poly1305-ietf', comp: 'zstd', level: 'high-ratio', label: 'zstd@high-ratio + chacha20-poly1305-ietf' },
+  { key: 'none__snappy-default', crypto: 'none', comp: 'snappy', level: 'default', label: 'snappy@default' },
+  { key: 'aes-128-gcm__snappy-default', crypto: 'aes-128-gcm', comp: 'snappy', level: 'default', label: 'snappy@default + aes-128-gcm' },
+  { key: 'aes-256-gcm__snappy-default', crypto: 'aes-256-gcm', comp: 'snappy', level: 'default', label: 'snappy@default + aes-256-gcm' },
+  { key: 'chacha20-poly1305-ietf__snappy-default', crypto: 'chacha20-poly1305-ietf', comp: 'snappy', level: 'default', label: 'snappy@default + chacha20-poly1305-ietf' },
 ];
 
 // Middle of a set of samples weighted by their duration; the plain median when every
@@ -275,15 +279,15 @@ const mbpsOf = (run) => (run && (run.valid || INCLUDE_INVALID) ? Number(run.mbps
 // One figure: the receiver's aggregate rate of every combination and packet size against the
 // number of interconnected nodes, as a ratio to that series' own 2-node run. QPS and
 // throughput have the same ratio, so one figure covers both metrics; the absolute values are
-// in the tables. The 120 lines (20 combinations x 6 packet sizes) are told apart by three cues:
+// in the tables. The 144 lines (24 combinations x 6 packet sizes) are told apart by three cues:
 //   colour = packet size (the node-count effect depends on it first)
 //   marker = compression
 //   stroke = crypto
 // chartSizes carries the canvas of the figure for the SVG renderer.
 const SIZE_COLORS = ['#4e79a7', '#59a14f', '#f28e2b', '#e15759', '#b07aa1', '#2a9d8f'];
-const COMP_KEYS = ['none-default', 'lz4-fast', 'lz4-default', 'zstd-default', 'zstd-high-ratio'];
-const COMP_LABELS = { 'none-default': '无压缩', 'lz4-fast': 'lz4@fast', 'lz4-default': 'lz4@default', 'zstd-default': 'zstd@default', 'zstd-high-ratio': 'zstd@high-ratio' };
-const COMP_MARKERS = { 'none-default': 'circle', 'lz4-fast': 'triangle', 'lz4-default': 'emptyTriangle', 'zstd-default': 'rect', 'zstd-high-ratio': 'emptyRect' };
+const COMP_KEYS = ['none-default', 'lz4-fast', 'lz4-default', 'zstd-default', 'zstd-high-ratio', 'snappy-default'];
+const COMP_LABELS = { 'none-default': '无压缩', 'lz4-fast': 'lz4@fast', 'lz4-default': 'lz4@default', 'zstd-default': 'zstd@default', 'zstd-high-ratio': 'zstd@high-ratio', 'snappy-default': 'snappy@default' };
+const COMP_MARKERS = { 'none-default': 'circle', 'lz4-fast': 'triangle', 'lz4-default': 'emptyTriangle', 'zstd-default': 'rect', 'zstd-high-ratio': 'emptyRect', 'snappy-default': 'diamond' };
 const CRYPTO_STROKES = { none: 'solid', 'aes-128-gcm': [7, 4], 'aes-256-gcm': [1.5, 3], 'chacha20-poly1305-ietf': [9, 3, 2, 3] };
 const compKeyOf = (combo) => `${combo.comp}-${combo.level}`;
 const seriesName = (combo, i) => `${combo.label} · ${SIZE_LABELS[i]}`;
@@ -441,7 +445,7 @@ saveChart(
   540
 );
 
-// All 20 crypto x compression combos at 1000 nodes (throughput + QPS), matching the
+// All 24 crypto x compression combos at 1000 nodes (throughput + QPS), matching the
 // single-pair combo chart color/stroke/marker convention for direct visual comparison.
 const MULTI_COMP_COLORS = {
   'none-default': '#5470c6',
@@ -449,6 +453,7 @@ const MULTI_COMP_COLORS = {
   'lz4-default': '#3ba272',
   'zstd-default': '#fc8452',
   'zstd-high-ratio': '#ee6666',
+  'snappy-default': '#9a60b4',
 };
 const MULTI_CRYPTO_STYLE = {
   none: { stroke: 'solid', marker: 'circle' },

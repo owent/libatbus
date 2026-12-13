@@ -124,6 +124,10 @@ COMBOS=(
   "aes-128-gcm|zstd|high-ratio"
   "aes-256-gcm|zstd|high-ratio"
   "chacha20-poly1305-ietf|zstd|high-ratio"
+  "none|snappy|default"
+  "aes-128-gcm|snappy|default"
+  "aes-256-gcm|snappy|default"
+  "chacha20-poly1305-ietf|snappy|default"
 )
 if [ -n "${COMBO_FILTER:-}" ]; then
   read -r -a WANTED <<<"$COMBO_FILTER"
