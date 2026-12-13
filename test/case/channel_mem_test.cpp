@@ -400,3 +400,120 @@ CASE_TEST(channel, mem_miso) {
 
 #endif
 
+namespace {
+// Layout shared with the mem channel in channel_mem.cpp: the channel head is always 4KB and the
+// node heads follow it, so the flag of the first node sits right behind the head. No public API
+// leaves a block half written, so the cases below borrow that flag to model a writer which has
+// advanced the write cursor but has not finished the block.
+static const size_t kMemChannelHeadSize = 4 * 1024;
+static const uint32_t kMemFlagWritten = 0x00000001;    // mem_flag::kWritten
+static const uint32_t kMemFlagStartNode = 0x00000002;  // mem_flag::kStartNode
+
+// CASE_EXPECT_* takes its arguments by reference and cannot bind to a volatile value.
+static uint32_t mem_first_node_flag(const void *buffer) {
+  return *reinterpret_cast<const volatile uint32_t *>(static_cast<const unsigned char *>(buffer) + kMemChannelHeadSize);
+}
+
+static void mem_set_first_node_flag(void *buffer, uint32_t flag) {
+  *reinterpret_cast<volatile uint32_t *>(static_cast<unsigned char *>(buffer) + kMemChannelHeadSize) = flag;
+}
+}  // namespace
+
+// A live writer can be scheduled out in the middle of a write. The default write timeout must not
+// treat such a short stall as an abandoned block, or the message is lost without any error.
+CASE_TEST(channel, mem_recv_delivers_block_after_short_write_stall) {
+  using namespace atbus::channel;
+  const size_t buffer_len = 64 * 1024;
+  unsigned char *buffer = new unsigned char[buffer_len];
+
+  mem_channel *channel = nullptr;
+  CASE_EXPECT_EQ(0, mem_init(buffer, buffer_len, &channel, nullptr));  // default configuration
+  CASE_EXPECT_NE(nullptr, channel);
+  if (nullptr == channel) {
+    delete[] buffer;
+    return;
+  }
+
+  const char sent[] = "stalled block";
+  char received[sizeof(sent)] = {0};
+  size_t received_len = 0;
+  CASE_EXPECT_EQ(0, mem_send(channel, sent, sizeof(sent)));
+  CASE_EXPECT_EQ(kMemFlagStartNode | kMemFlagWritten, mem_first_node_flag(buffer));
+  mem_set_first_node_flag(buffer, kMemFlagStartNode);  // the writer has reserved the block but not finished it
+
+  // The first read of an unfinished block only records the time.
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_NO_DATA, mem_recv(channel, received, sizeof(received), &received_len));
+
+  // Far longer than writing this block takes and than the former 4ms threshold, far shorter than
+  // the default timeout.
+  CASE_THREAD_SLEEP_MS(100);
+
+  // The reader polls again while the writer is still stalled.
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_NO_DATA, mem_recv(channel, received, sizeof(received), &received_len));
+
+  mem_set_first_node_flag(buffer, kMemFlagStartNode | kMemFlagWritten);  // the writer finishes the block
+  received_len = 0;
+  CASE_EXPECT_EQ(0, mem_recv(channel, received, sizeof(received), &received_len));
+  CASE_EXPECT_EQ(sizeof(sent), received_len);
+  CASE_EXPECT_EQ(0, memcmp(sent, received, sizeof(sent)));
+
+  mem_stats_block_error stats_error;
+  mem_stats_get_error(channel, stats_error);
+  CASE_EXPECT_EQ(0, stats_error.read_write_timeout_count);
+  CASE_EXPECT_EQ(0, stats_error.read_bad_block_count);
+  CASE_EXPECT_EQ(0, stats_error.read_bad_node_count);
+
+  delete[] buffer;
+}
+
+// When a writer dies in the middle of a write, the reader has to skip the unfinished block once
+// the write timeout expires, otherwise every later message on the channel is blocked. While
+// waiting, a reader typically sleeps in its event loop and barely uses CPU time, so the timeout
+// has to follow the wall clock.
+CASE_TEST(channel, mem_recv_skips_unfinished_block_after_write_timeout) {
+  using namespace atbus::channel;
+  const size_t buffer_len = 64 * 1024;
+  unsigned char *buffer = new unsigned char[buffer_len];
+
+  mem_channel *channel = nullptr;
+  CASE_EXPECT_EQ(0, mem_init(buffer, buffer_len, &channel, nullptr));
+  CASE_EXPECT_NE(nullptr, channel);
+  if (nullptr == channel) {
+    delete[] buffer;
+    return;
+  }
+
+  // Keep the case short; the default timeout is covered by the short-stall case above.
+  CASE_EXPECT_EQ(0, mem_configure_set_write_timeout(channel, 50));
+  CASE_EXPECT_EQ(50, mem_configure_get_write_timeout(channel));
+
+  const char abandoned[] = "abandoned block";
+  const char next[] = "next block";
+  char received[sizeof(abandoned)] = {0};
+  size_t received_len = 0;
+  CASE_EXPECT_EQ(0, mem_send(channel, abandoned, sizeof(abandoned)));
+  mem_set_first_node_flag(buffer, kMemFlagStartNode);  // the writer stops in the middle of the write
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_NO_DATA, mem_recv(channel, received, sizeof(received), &received_len));
+
+  // Several times the timeout, spent without using CPU time.
+  CASE_THREAD_SLEEP_MS(300);
+
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_NO_DATA, mem_recv(channel, received, sizeof(received), &received_len));
+  mem_stats_block_error stats_error;
+  mem_stats_get_error(channel, stats_error);
+  CASE_EXPECT_EQ(1, stats_error.read_write_timeout_count);
+  CASE_EXPECT_EQ(1, stats_error.read_bad_block_count);
+  CASE_EXPECT_EQ(1, stats_error.read_bad_node_count);
+
+  // A writer that was only stalled may still finish its block after the block has been dropped.
+  // The late flag must not disturb the reader, and the channel has to stay usable.
+  mem_set_first_node_flag(buffer, kMemFlagWritten);
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_NO_DATA, mem_recv(channel, received, sizeof(received), &received_len));
+
+  CASE_EXPECT_EQ(0, mem_send(channel, next, sizeof(next)));
+  CASE_EXPECT_EQ(0, mem_recv(channel, received, sizeof(received), &received_len));
+  CASE_EXPECT_EQ(sizeof(next), received_len);
+  CASE_EXPECT_EQ(0, memcmp(next, received, sizeof(next)));
+
+  delete[] buffer;
+}

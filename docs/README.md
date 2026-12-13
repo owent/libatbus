@@ -80,7 +80,7 @@ struct mem_channel {
 struct mem_conf {
     size_t protect_node_count;	/** 保护节点个数：用于降低冲突概率 **/
     size_t protect_memory_size;	/** 保护内存大小：用于降低冲突概率 **/
-    uint64_t conf_send_timeout_ms;	/** 发送超时阀值：用于降低冲突概率 **/
+    uint64_t conf_send_timeout_ms;	/** 写入超时保护时长（毫秒）：接收端读到未写完的数据块后等待多久就跳过它，默认 1000 **/
 
     // TODO 接收端校验号(用于保证只有一个接收者)
     volatile std::atomic<size_t> atomic_receiver_identify;
@@ -101,6 +101,12 @@ struct mem_conf {
 2. 分配操作序号
 2. 获取第一个节点是否准备完成状态
 3. 如果不是完成状态尝试设置首读时间，如果首读超出阀值则认为写错误。此时reset脏节点（非头且不到写游标节点）后移动读游标
+
+**写入超时保护：**
+
+接收端读到“写游标已推进、但首节点还没写完”的数据块时，先记下时间；超过 `conf_send_timeout_ms`（默认 1000ms，按单调墙钟时间计算）仍未写完，就按发送端已崩溃处理，跳过该数据块并计入 `read_write_timeout_count`，后面的消息继续读取。
+
+这个时长必须远大于单个消息的写入耗时，因为发送端在写入过程中被调度走同样会计入等待：被抢占超过该时长的活跃发送端会丢掉正在写入的那条消息，而发送端仍视为发送成功。发送端真的在写入中途崩溃时，接收端最多被该数据块阻塞这么久。直接使用通道时可以通过 `mem_configure_set_write_timeout` / `shm_configure_set_write_timeout` 调整。
 
 
 **关于冲突：**

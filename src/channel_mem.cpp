@@ -7,12 +7,12 @@
  */
 
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <utility>
@@ -222,6 +222,12 @@ static inline bool check_flag(uint32_t flag, mem_flag checked) { return (flag & 
 static inline uint32_t set_flag(uint32_t flag, mem_flag checked) { return flag | static_cast<uint32_t>(checked); }
 
 /**
+ * @brief 默认的写入超时保护时长（毫秒）
+ * @see mem_default_conf
+ */
+static constexpr const uint64_t kDefaultWriteTimeoutMs = 1000;
+
+/**
  * @brief 生存默认配置
  * @param conf
  */
@@ -231,14 +237,18 @@ static void mem_default_conf(mem_channel *channel) {
     return;
   }
 
-// 根据Jeffrey Dean 2007年发布的一个数据，内存4ms大约能复制16MB数据
-// 我们实测的每秒大约能传输数据量大于1GB，所以最大消息长度在4MB以内时4ms都足够传输整个消息，但是超出这个数值最好就再设置长一点
-// 这里我们不考虑CPU调度切换，因为这个情况下无法估计时间，所以就让他超时吧
-#if ATBUS_MACRO_MESSAGE_LIMIT <= 4 * 1024 * 1024
-  channel->conf.conf_send_timeout_ms = 4;
-#else
-  channel->conf.conf_send_timeout_ms = (ATBUS_MACRO_MESSAGE_LIMIT / (1024 * 1024)) + 1;
-#endif
+  // 写入超时保护：接收端读到“写游标已推进、但首节点还没写完”的数据块时，等待超过这个时长仍未写完，
+  // 就按发送端已崩溃处理并跳过该数据块。发送端在写入过程中被调度走同样会计入这段等待，所以这个值必须远大于
+  // 最大消息的写入耗时（拷贝加校验，4MB 以内约 4ms），否则被抢占超过该时长的活跃发送端会丢掉正在写入的消息，
+  // 而发送端仍视为发送成功。代价是发送端真的在写入中途崩溃时，接收端最多被该数据块阻塞这么久。
+  channel->conf.conf_send_timeout_ms = kDefaultWriteTimeoutMs;
+  {
+    // 最大消息很大时，拷贝和校验本身的耗时（约 1MB/ms）也要留够
+    const uint64_t transfer_time_ms = static_cast<uint64_t>(ATBUS_MACRO_MESSAGE_LIMIT / (1024 * 1024)) + 1;
+    if (transfer_time_ms > channel->conf.conf_send_timeout_ms) {
+      channel->conf.conf_send_timeout_ms = transfer_time_ms;
+    }
+  }
   channel->conf.write_retry_times = 4;  // 默认写序列错误重试4次
 
   if (!channel->conf.protect_node_count && channel->conf.protect_memory_size) {
@@ -404,6 +414,18 @@ static inline size_t mem_calc_node_num(mem_channel *channel, size_t len) {
  * @note Hash 快速校验
  */
 static inline uint64_t mem_fast_check(const void *src, size_t len) { return XXH3_64bits(src, len); }
+
+/**
+ * @brief 单调墙钟时间（毫秒），用于写入超时保护的超时判定
+ * @note 不能用 clock()：POSIX 上它是进程的 CPU 时间，接收端在等待期间睡眠或阻塞在事件循环里时几乎不前进，
+ *       超时就迟迟不会到期；Windows 上它又是进程启动以来的墙钟时间，两边的含义不同。
+ *       通道头里的 first_failed_writing_time 只由接收端读写，所以这里不要求跨进程使用同一个时间原点。
+ */
+static inline uint64_t mem_now_ms() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 }  // namespace
 
@@ -758,7 +780,7 @@ ATBUS_MACRO_API int mem_recv(mem_channel *channel, void *buf, size_t len, size_t
         break;
       }
     } else {
-      uint64_t cnow = static_cast<uint64_t>(clock() / (CLOCKS_PER_SEC / 1000));  // 转换到毫秒
+      uint64_t cnow = mem_now_ms();
 
       // 上面提到的快速跳过流程
       UTIL_UNLIKELY_IF (timeout_operation_seq && timeout_operation_seq == node_head->operation_seq &&
