@@ -274,6 +274,38 @@ CASE_TEST(atbus_topology, topology_registry_update_and_remove) {
   CASE_EXPECT_FALSE(registry->get_peer(10));
 }
 
+CASE_TEST(atbus_topology, topology_registry_restores_downstream_after_same_parent_put) {
+  auto registry = atbus::topology_registry::create();
+  CASE_EXPECT_TRUE(registry != nullptr);
+  if (registry == nullptr) return;
+  CASE_EXPECT_TRUE(registry->update_peer(2, 0, nullptr));
+  CASE_EXPECT_TRUE(registry->update_peer(4, 2, nullptr));
+  CASE_EXPECT_TRUE(registry->update_peer(8, 4, nullptr));
+  auto parent = registry->get_peer(2);
+  auto child = registry->get_peer(4);
+  CASE_EXPECT_TRUE(parent != nullptr && child != nullptr);
+  if (parent == nullptr || child == nullptr) return;
+
+  // Peer 8 keeps 4 alive while 4 is absent from the downstream list of 2.
+  registry->remove_peer(4);
+  CASE_EXPECT_TRUE(registry->get_peer(4) == child);
+  CASE_EXPECT_FALSE(parent->contains_downstream(4));
+  CASE_EXPECT_TRUE(registry->update_peer(4, 2, nullptr));
+  CASE_EXPECT_TRUE(child->get_upstream() == parent);
+  CASE_EXPECT_TRUE(child->contains_downstream(8));
+  CASE_EXPECT_TRUE(parent->contains_downstream(4));
+
+  // Repeated PUTs must expose exactly one edge to topology walkers.
+  CASE_EXPECT_TRUE(registry->update_peer(4, 2, nullptr));
+  size_t count = 0;
+  parent->foreach_downstream([&](const atbus::topology_peer::ptr_t &peer) {
+    CASE_EXPECT_TRUE(peer == child);
+    ++count;
+    return true;
+  });
+  CASE_EXPECT_EQ(1u, count);
+}
+
 CASE_TEST(atbus_topology, topology_registry_proactive_peer_not_auto_removed_when_orphaned) {
   atbus::topology_registry::ptr_t registry = atbus::topology_registry::create();
   CASE_EXPECT_TRUE(registry);
@@ -598,4 +630,3 @@ CASE_TEST(atbus_topology, topology_registry_update_peer_cycle_detection) {
     CASE_EXPECT_EQ(1, peer2->get_upstream()->get_bus_id());
   }
 }
-

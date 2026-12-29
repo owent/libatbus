@@ -261,6 +261,10 @@ ATBUS_MACRO_API bool topology_registry::update_peer(bus_id_t target_bus_id, bus_
     }
 
     if (peer->get_upstream() == upstream) {
+      // 仍有下游的节点在 DELETE 后会保留上游指针，重新上线时需补回反向关联。
+      if (upstream != nullptr && !upstream->contains_downstream(target_bus_id)) {
+        upstream->add_downstream(peer);
+      }
       return true;
     }
 
