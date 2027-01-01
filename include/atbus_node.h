@@ -23,6 +23,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -37,8 +38,8 @@
 #include "detail/libatbus_config.h"
 #include "detail/libatbus_error.h"
 
-#include "atbus_endpoint.h"
-#include "atbus_topology.h"
+#include "./atbus_endpoint.h"
+#include "./atbus_topology.h"
 
 // clang-format off
 #if defined(__clang__)
@@ -699,6 +700,9 @@ class node final : public atfw::util::design_pattern::noncopyable {
   ATBUS_MACRO_API bool remove_connection_timer(const connection *conn, bool reset);
 
   ATBUS_MACRO_API size_t get_connection_timer_size() const;
+
+  // 传入 connection::get_address().address。返回 false 时可确认该通道没有未完成的连接。
+  ATBUS_MACRO_API bool may_have_pending_connection(const std::string &channel_address) const;
 
   ATBUS_MACRO_API std::chrono::system_clock::time_point get_timer_tick() const;
 

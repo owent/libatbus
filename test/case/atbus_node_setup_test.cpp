@@ -3,13 +3,6 @@
 
 #include <signal.h>
 
-#include <cstdlib>
-#include <cstring>
-#include <iomanip>
-#include <iostream>
-#include <sstream>
-#include <string>
-
 #include <atbus_connection.h>
 #include <atbus_node.h>
 #include <libatbus_protocol.h>
@@ -21,10 +14,17 @@
 
 #include <algorithm/crypto_cipher.h>
 
-#include "atbus_test_utils.h"
-#include "frame/test_macros.h"
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <utility>
 
-#include <stdarg.h>
+#include "./atbus_test_utils.h"
+#include "frame/test_macros.h"
 
 CASE_TEST_EVENT_ON_START(unit_test_event_on_start_setup_project_directory) {
   std::string project_dir;
@@ -191,11 +191,14 @@ CASE_TEST(atbus_node_setup, reset_connection_after_loopback_redirect) {
     atbus::connection::ptr_t conn = atbus::connection::create(node.get(), "atcp://0.0.0.0:16433", false);
     CASE_EXPECT_TRUE(!!conn);
     CASE_EXPECT_EQ(1, node->get_connection_timer_size());
+    CASE_EXPECT_TRUE(node->may_have_pending_connection("atcp://127.0.0.1:16433"));
+    CASE_EXPECT_FALSE(node->may_have_pending_connection("atcp://127.0.0.1:16434"));
 
     conn->connect();
     // 连接发起后, reset 必须把连接从未完成连接列表中移除
     conn->reset();
     CASE_EXPECT_EQ(0, node->get_connection_timer_size());
+    CASE_EXPECT_FALSE(node->may_have_pending_connection("atcp://127.0.0.1:16433"));
   }
 
   unit_test_setup_exit(&ev_loop);
@@ -300,9 +303,22 @@ CASE_TEST(atbus_node_setup, create_connection_with_duplicated_address) {
     // 两个连接必须能互不影响地移除
     conn1->reset();
     CASE_EXPECT_EQ(1, node->get_connection_timer_size());
+    const auto &address = conn2->get_address().address;
+    CASE_EXPECT_TRUE(node->may_have_pending_connection(address));
+    CASE_EXPECT_FALSE(node->may_have_pending_connection("ipv4://127.0.0.1:16435"));
+
+    // 先移除覆盖地址索引的新连接时，旧连接仍在握手，不能把索引缺失当成握手结束。
+    auto newer = atbus::connection::create(node.get(), address, false);
+    CASE_EXPECT_TRUE(!!newer);
+    if (newer) {
+      newer->reset();
+      CASE_EXPECT_EQ(1, node->get_connection_timer_size());
+      CASE_EXPECT_TRUE(node->may_have_pending_connection(address));
+    }
 
     conn2->reset();
     CASE_EXPECT_EQ(0, node->get_connection_timer_size());
+    CASE_EXPECT_FALSE(node->may_have_pending_connection(address));
   }
 
   unit_test_setup_exit(&ev_loop);

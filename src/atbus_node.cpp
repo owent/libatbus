@@ -59,7 +59,7 @@ ATBUS_MACRO_NAMESPACE_BEGIN
 namespace {
 
 // 2026-01-01 00:00:00 UTC
-constexpr const static uint64_t kInitialSequenceOffset = static_cast<uint64_t>(1767225600) * 1000000;
+static constexpr uint64_t kInitialSequenceOffset = static_cast<uint64_t>(1767225600) * 1000000;
 
 static void atbus_node_global_init_once() {
   uv_loop_t loop;
@@ -813,8 +813,7 @@ ATBUS_MACRO_API int node::proc(std::chrono::system_clock::time_point now) {
     return ret;
   }
 
-  // TODO 以后可以优化成event_fd通知，这样就不需要轮询了
-  // 点对点IO流通道
+  // 轮询点对点 IO 流通道，后续可改用 eventfd 通知。
   for (std::unordered_map<std::string, connection::ptr_t>::iterator iter = proc_connections_.begin();
        iter != proc_connections_.end(); ++iter) {
     ret += iter->second->proc(*this, now);
@@ -2094,6 +2093,13 @@ ATBUS_MACRO_API bool node::remove_connection_timer(const connection *conn, bool 
 }
 
 ATBUS_MACRO_API size_t node::get_connection_timer_size() const { return event_timer_.connecting_list_by_ptr.size(); }
+
+ATBUS_MACRO_API bool node::may_have_pending_connection(const std::string &channel_address) const {
+  const auto &by_channel = event_timer_.connecting_list_by_channel;
+  // 同地址的连接会覆盖索引。两份索引数量不一致时，查不到地址也不能排除仍有连接在握手。
+  return event_timer_.connecting_list_by_ptr.size() != by_channel.size() ||
+         by_channel.find(channel_address) != by_channel.end();
+}
 
 ATBUS_MACRO_API std::chrono::system_clock::time_point node::get_timer_tick() const { return event_timer_.tick; }
 
