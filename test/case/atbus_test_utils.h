@@ -22,6 +22,11 @@ void unit_test_setup_exit(uv_loop_t *ev, uint64_t timeout_ms = 30000);
 // instead of failing.
 bool unit_test_probe_ipv6_loopback();
 
+// Pick an unused TCP port on the IPv4 loopback address for cases whose subject is the real TCP transport. The probing
+// socket binds port 0, reads the assigned port back and is closed before the port is returned, so another process may
+// still take the port first; callers must keep asserting their own listen result. Returns 0 when no port is available.
+int unit_test_pick_free_loopback_port();
+
 struct unit_test_libuv_wait_manager {
   unit_test_libuv_wait_manager(uv_loop_t *ev, uint64_t timeout_ms, uint64_t tick_ms, bool print_error);
   ~unit_test_libuv_wait_manager();

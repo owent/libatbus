@@ -157,6 +157,62 @@ bool unit_test_probe_ipv6_loopback() {
   return ctx.result;
 }
 
+namespace {
+struct unit_test_free_port_probe_context {
+  uv_tcp_t handle;
+  bool handle_inited;
+  int port;
+};
+
+static void unit_test_free_port_probe_on_close(uv_handle_t *) {}
+
+static void unit_test_free_port_probe_finish(unit_test_free_port_probe_context *ctx) {
+  if (ctx->handle_inited) {
+    uv_close(reinterpret_cast<uv_handle_t *>(&ctx->handle), unit_test_free_port_probe_on_close);
+    ctx->handle_inited = false;
+  }
+}
+}  // namespace
+
+int unit_test_pick_free_loopback_port() {
+  uv_loop_t loop;
+  if (0 != uv_loop_init(&loop)) {
+    return 0;
+  }
+
+  unit_test_free_port_probe_context ctx;
+  memset(&ctx, 0, sizeof(ctx));
+
+  do {
+    if (0 != uv_tcp_init(&loop, &ctx.handle)) {
+      break;
+    }
+    ctx.handle_inited = true;
+
+    // Port 0 lets the OS assign an unused port, which is then read back from the bound socket.
+    sockaddr_in addr;
+    if (0 != uv_ip4_addr("127.0.0.1", 0, &addr)) {
+      break;
+    }
+    if (0 != uv_tcp_bind(&ctx.handle, reinterpret_cast<const sockaddr *>(&addr), 0)) {
+      break;
+    }
+
+    int name_len = sizeof(addr);
+    if (0 != uv_tcp_getsockname(&ctx.handle, reinterpret_cast<sockaddr *>(&addr), &name_len)) {
+      break;
+    }
+    ctx.port = ntohs(addr.sin_port);
+  } while (false);
+
+  // Release the port before returning, then drain the close callback so the loop can be closed.
+  unit_test_free_port_probe_finish(&ctx);
+  uv_run(&loop, UV_RUN_DEFAULT);
+  uv_loop_close(&loop);
+
+  return ctx.port;
+}
+
 static void unit_test_timer_close_handle(uv_handle_t *handle) {
   handle->data = nullptr;
   uv_stop(handle->loop);

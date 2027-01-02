@@ -491,40 +491,56 @@ CASE_TEST(atbus_node_setup, upstream_channel_follows_dial_and_reset) {
   {
     auto server = atbus::node::create();
     auto client = atbus::node::create();
-    const char *address = "atcp://127.0.0.1:16435";
-    CASE_EXPECT_EQ(0, server->init(1, &conf));
-    CASE_EXPECT_EQ(0, server->listen("ipv4://127.0.0.1:16435"));
-    CASE_EXPECT_EQ(0, server->start());
-    auto upstream = conf;
-    upstream.upstream_address = "ipv4://0.0.0.0:16435";
-    CASE_EXPECT_EQ(0, client->init(2, &upstream));
-    CASE_EXPECT_EQ(0, client->start());
-    UNITTEST_WAIT_UNTIL(&loop, client->is_endpoint_available(1) && client->get_connection_timer_size() == 0, 8000, 0) {}
-    CASE_EXPECT_TRUE(client->get_upstream_endpoint() != nullptr);
+    do {
+      // 监听端口在运行时选取，不与其他用例或并行运行的测试进程共用固定端口
+      const int port = unit_test_pick_free_loopback_port();
+      CASE_EXPECT_NE(0, port);
+      if (0 == port) {
+        CASE_MSG_ERROR() << "no free loopback port could be picked, skip the rest of this case" << std::endl;
+        break;
+      }
+      const std::string address = "atcp://127.0.0.1:" + std::to_string(port);
+      auto upstream = conf;
+      upstream.upstream_address = "ipv4://0.0.0.0:" + std::to_string(port);
 
-    // 上游断开后，自动重连应接管同通道的在途握手，普通拨号不能改写其身份。
-    CASE_EXPECT_EQ(0, client->remove_endpoint(1));
-    auto pending = atbus::connection::create(client.get(), address, false);
-    auto other = atbus::connection::create(client.get(), "atcp://127.0.0.1:16436", false);
-    CASE_EXPECT_TRUE(pending && other);
-    if (pending && other) {
-      client->proc(client->get_timer_tick() + std::chrono::milliseconds(1));
-      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
-      CASE_EXPECT_EQ(0, client->connect(other->get_origin_address()));
-      CASE_EXPECT_EQ(2u, client->get_connection_timer_size());
-      other->reset();
-      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
-      pending->reset();
-      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kLostUpstream);
-    }
+      CASE_EXPECT_EQ(0, server->init(1, &conf));
+      const int listen_ret = server->listen("ipv4://127.0.0.1:" + std::to_string(port));
+      CASE_EXPECT_EQ(0, listen_ret);
+      // 端口选取到 listen 之间仍可能被其他进程占用，这属于环境前置条件不满足，不再继续依赖监听的流程
+      if (0 != listen_ret) {
+        break;
+      }
+      CASE_EXPECT_EQ(0, server->start());
+      CASE_EXPECT_EQ(0, client->init(2, &upstream));
+      CASE_EXPECT_EQ(0, client->start());
+      UNITTEST_WAIT_UNTIL(&loop, client->is_endpoint_available(1) && client->get_connection_timer_size() == 0, 8000,
+                          0) {}
+      CASE_EXPECT_TRUE(client->get_upstream_endpoint() != nullptr);
 
-    // 同一对象重新初始化后，旧上游地址可以作为普通业务地址使用。
-    CASE_EXPECT_EQ(0, client->init(3, &conf));
-    CASE_EXPECT_EQ(0, client->start());
-    CASE_EXPECT_EQ(0, client->connect(address));
-    UNITTEST_WAIT_UNTIL(&loop, client->get_endpoint(1) != nullptr, 8000, 0) {}
-    CASE_EXPECT_TRUE(client->get_endpoint(1) != nullptr);
-    CASE_EXPECT_TRUE(client->get_upstream_endpoint() == nullptr);
+      // 上游断开后，自动重连应接管同通道的在途握手，普通拨号不能改写其身份。
+      CASE_EXPECT_EQ(0, client->remove_endpoint(1));
+      auto pending = atbus::connection::create(client.get(), address, false);
+      auto other = atbus::connection::create(client.get(), "atcp://127.0.0.1:16436", false);
+      CASE_EXPECT_TRUE(pending && other);
+      if (pending && other) {
+        client->proc(client->get_timer_tick() + std::chrono::milliseconds(1));
+        CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
+        CASE_EXPECT_EQ(0, client->connect(other->get_origin_address()));
+        CASE_EXPECT_EQ(2u, client->get_connection_timer_size());
+        other->reset();
+        CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
+        pending->reset();
+        CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kLostUpstream);
+      }
+
+      // 同一对象重新初始化后，旧上游地址可以作为普通业务地址使用。
+      CASE_EXPECT_EQ(0, client->init(3, &conf));
+      CASE_EXPECT_EQ(0, client->start());
+      CASE_EXPECT_EQ(0, client->connect(address));
+      UNITTEST_WAIT_UNTIL(&loop, client->get_endpoint(1) != nullptr, 8000, 0) {}
+      CASE_EXPECT_TRUE(client->get_endpoint(1) != nullptr);
+      CASE_EXPECT_TRUE(client->get_upstream_endpoint() == nullptr);
+    } while (false);
   }
   unit_test_setup_exit(&loop);
 }
