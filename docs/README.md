@@ -59,7 +59,7 @@ struct mem_channel {
     volatile std::atomic<size_t> atomic_write_cur;  // std::atomic也是POD类型
 
     // 第一次读到正在写入数据的时间
-    uint32_t first_failed_writing_time; /** 第一次读到正在写节点的时间，用于跳过错误写 **/
+    uint64_t first_failed_writing_time; /** 首次读到未写完节点的单调时钟时间，单位为毫秒 **/
 
     volatile std::atomic<uint32_t> atomic_operation_seq; // 操作序列号(用于保证只有一个接收者)
 
@@ -71,9 +71,9 @@ struct mem_channel {
     size_t area_end_offset;		/** 地址偏移: 使用的缓冲区尾部 **/
 
     // 统计信息
-    size_t block_bad_count; 	// 读取到坏块次数
-    size_t block_timeout_count; // 读取到写入超时块次数
-    size_t node_bad_count; 		// 读取到坏node次数
+    size_t read_bad_node_count;      // 读取到错误节点的次数
+    size_t read_bad_block_count;     // 读取到错误数据块的次数
+    size_t read_write_timeout_count; // 读取到写入超时块的次数
 };
 
 // 配置数据结构
@@ -104,9 +104,15 @@ struct mem_conf {
 
 **写入超时保护：**
 
-接收端读到“写游标已推进、但首节点还没写完”的数据块时，先记下时间；超过 `conf_send_timeout_ms`（默认 1000ms，按单调墙钟时间计算）仍未写完，就按发送端已崩溃处理，跳过该数据块并计入 `read_write_timeout_count`，后面的消息继续读取。
+写游标已经推进、首节点仍未写完时，接收端第一次读到该块会调用 `mem_now_ms()` 记录单调时钟
+（`std::chrono::steady_clock`）的毫秒值。后续读取时，如果等待时间已超过 `conf_send_timeout_ms` 且写入仍未完成，
+接收端就跳过该块，将 `read_write_timeout_count` 加一，继续读取后面的消息。接收端休眠或等待事件的时间也计入超时。
 
-这个时长必须远大于单个消息的写入耗时，因为发送端在写入过程中被调度走同样会计入等待：被抢占超过该时长的活跃发送端会丢掉正在写入的那条消息，而发送端仍视为发送成功。发送端真的在写入中途崩溃时，接收端最多被该数据块阻塞这么久。直接使用通道时可以通过 `mem_configure_set_write_timeout` / `shm_configure_set_write_timeout` 调整。
+默认等待 1000 毫秒。若按最大消息大小估算的传输时间更长，默认值取
+`ATBUS_MACRO_MESSAGE_LIMIT / (1024 * 1024) + 1` 毫秒，除法取整。
+发送端被抢占过久也可能触发超时，导致发送端报告成功而接收端跳过该消息。
+直接使用通道时，可用 `mem_configure_set_write_timeout` 或 `shm_configure_set_write_timeout` 调整等待时间，
+为单条消息的复制、校验和调度延迟留出余量。
 
 
 **关于冲突：**
@@ -114,7 +120,7 @@ struct mem_conf {
 1. **读-读冲突：**只考虑单点读，没有这个问题。
 2. **读-写冲突：**head有写完毕标记位，当写数据块准备完毕时才开始读。
 3. **写-写冲突：**写游标是原子操作，每个节点写缓冲区独立。如果两个节点同时写一个块，则只有一个能写成功。如果写序列中任意块写失败，则整体返回空间不足，写失败。（防止读失败后释放的内存被重新写导致写冲突）
-4. **写进程崩溃：**会产生赃数据块，即写完标记永远是未写完。这时候可以利用上上面提到的第一次读取时间。如果是0，则取当前时间赋值，否则如果超出容忍值，就视为赃数据块。取时间可以使用clock函数（Linux下实测每次执行消耗约160ns），也可以用汇编直接提取CPU时钟。一般情况下系统应该在数百次读取无数据后休眠至少一个时间片的时间(Linux下一般最少有4ms)，这时候写进程还没写完基本可以认为是出现赃数据。
+4. **写进程崩溃**时可能留下未写完的数据块。接收端按上面的写入超时规则跳过该块。
 5. **读进程崩溃：**移动读游标是最后的操作，下次启动时可以继续，不会丢失数据
 
 **写-读失败-写覆盖问题：**

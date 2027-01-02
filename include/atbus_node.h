@@ -509,6 +509,7 @@ class node final : public atfw::util::design_pattern::noncopyable {
   /**
    * @brief 设置当前节点的上游端点拓扑关系
    * @param tid 上游端点ID
+   * @note 重复设置同一上游会恢复缺失的反向下游关系，不重复切换端点或通知上游变更。
    */
   ATBUS_MACRO_API void set_topology_upstream(bus_id_t tid);
 
@@ -835,6 +836,9 @@ class node final : public atfw::util::design_pattern::noncopyable {
   ATBUS_MACRO_API void dump_listen_to_channel_data(gsl::string_view listen_address, protocol::channel_data &ch);
 
  private:
+  int connect_impl(gsl::string_view addr_str, bool is_upstream);
+  bool is_upstream_connection(const connection &conn) const noexcept;
+
   static endpoint *find_route(endpoint_collection_t &coll, bus_id_t id);
 
   bool insert_child(endpoint_collection_t &coll, const endpoint::ptr_t &ep, bool ignore_event = false);
@@ -952,6 +956,7 @@ class node final : public atfw::util::design_pattern::noncopyable {
   // 上游节点
   struct upstream_info_t {
     endpoint::ptr_t node_;
+    std::string channel_address;  // 最近一次上游拨号使用的归一化通道地址。
   };
   upstream_info_t node_upstream_;  // 上游节点（默认路由，自动重连）
 

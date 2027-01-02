@@ -647,7 +647,7 @@ ATBUS_MACRO_API int node::start(const start_conf_t &start_conf) {
   if (0 != get_id() && !conf_.upstream_address.empty()) {
     if (!node_upstream_.node_) {
       // 如果上游节点被激活了，那么上游节点操作时间必须更新到非0值，以启用这个功能
-      if (connect(conf_.upstream_address) >= 0) {
+      if (connect_impl(conf_.upstream_address, true) >= 0) {
         // first_idle_timeout 是连接和握手的确认时限，不影响重试退避间隔
         event_timer_.upstream_op_timepoint = event_timer_.tick + conf_.first_idle_timeout;
         state_ = state_t::kConnectingUpstream;
@@ -710,18 +710,11 @@ ATBUS_MACRO_API int node::reset() {
   // endpoint 不应该游离在node以外，所以这里就应该要触发endpoint::reset
   remove_collection(node_route_);
 
-  // 清空正在连接或握手的列表
-  // 必须显式指定断开，以保证会主动断开正在进行的连接
-  // 因为正在进行的连接会增加connection的引用计数
+  // 与正常超时共用摘除入口，回调前同步移除两个索引。
   while (!event_timer_.connecting_list_by_ptr.empty()) {
-    timer_desc_ls<const connection *, connection::ptr_t>::type::iterator iter =
-        event_timer_.connecting_list_by_ptr.begin();
-    if (!iter->second || !iter->second->second) {
-      event_timer_.connecting_list_by_ptr.erase(iter);
-      continue;
-    }
-    remove_connection_timer(iter->second->second.get(), true);
+    remove_connection_timer(event_timer_.connecting_list_by_ptr.front().first, true);
   }
+  event_timer_.connecting_list_by_channel.clear();
 
   // 重置自身的endpoint
   if (self_) {
@@ -781,6 +774,7 @@ ATBUS_MACRO_API int node::reset() {
     static_buffer_ = nullptr;
   }
 
+  node_upstream_.channel_address.clear();
   conf_.flags.reset();
   state_ = state_t::kCreated;
   flags_.reset();
@@ -821,27 +815,15 @@ ATBUS_MACRO_API int node::proc(std::chrono::system_clock::time_point now) {
 
   // connection超时下线
   while (!event_timer_.connecting_list_by_ptr.empty()) {
-    timer_desc_ls<const connection *, connection::ptr_t>::type::iterator iter =
-        event_timer_.connecting_list_by_ptr.begin();
-
-    if (!iter->second) {
-      event_timer_.connecting_list_by_ptr.erase(iter);
-      continue;
-    }
-
-    if (!iter->second->second) {
-      event_timer_.connecting_list_by_ptr.erase(iter);
-      continue;
-    }
-
-    auto conn = iter->second->second;
+    const auto &timer = *event_timer_.connecting_list_by_ptr.front().second;
+    auto conn = timer.second;
 
     if (conn->is_connected()) {
       remove_connection_timer(conn.get(), false);
       continue;
     }
 
-    if (iter->second->first >= now) {
+    if (timer.first >= now) {
       break;
     }
 
@@ -864,7 +846,7 @@ ATBUS_MACRO_API int node::proc(std::chrono::system_clock::time_point now) {
 
     // 上游节点重连
     if (nullptr == ctl_conn) {
-      int res = connect(conf_.upstream_address);
+      int res = connect_impl(conf_.upstream_address, true);
       if (res < 0) {
         ATBUS_FUNC_NODE_ERROR(*this, nullptr, nullptr, 0, static_cast<ATBUS_ERROR_TYPE>(res),
                               "reconnect upstream node {} failed", conf_.upstream_address);
@@ -1105,17 +1087,23 @@ ATBUS_MACRO_API int node::listen(gsl::string_view addr_str) {
   return EN_ATBUS_ERR_SUCCESS;
 }
 
-ATBUS_MACRO_API int node::connect(gsl::string_view addr_str) {
+ATBUS_MACRO_API int node::connect(gsl::string_view addr_str) { return connect_impl(addr_str, false); }
+
+int node::connect_impl(gsl::string_view addr_str, bool is_upstream) {
   if (state_t::kCreated == state_) {
     return EN_ATBUS_ERR_NOT_INITED;
   }
 
-  // if there is already connection of this addr not completed, just return success
-  if (has_pending_connection(std::string{addr_str})) {
+  auto address = connection::make_channel_address(addr_str, false);
+  if (is_upstream) {
+    // 查重前记录通道，复用已有回环握手时也能识别上游的注册和断线回调。
+    node_upstream_.channel_address = address.address;
+  }
+  if (has_pending_connection(address.address)) {
     return EN_ATBUS_ERR_SUCCESS;
   }
 
-  connection::ptr_t conn = connection::create(this, addr_str, false);
+  connection::ptr_t conn = connection::create_with_address(this, addr_str, std::move(address));
   if (!conn) {
     return EN_ATBUS_ERR_MALLOC;
   }
@@ -1150,7 +1138,8 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str, endpoint *ep) {
   }
 
   // 同址可能有多个握手。只有已经绑定到目标端点的握手才能复用。
-  auto iter = event_timer_.connecting_list_by_channel.find(std::string{addr_str});
+  auto address = connection::make_channel_address(addr_str, false);
+  auto iter = event_timer_.connecting_list_by_channel.find(address.address);
   if (iter != event_timer_.connecting_list_by_channel.end()) {
     const auto &channel = iter->second;
     auto bound = [ep](const connection *pending) { return pending->get_binding() == ep; };
@@ -1160,7 +1149,7 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str, endpoint *ep) {
     }
   }
 
-  connection::ptr_t conn = connection::create(this, addr_str, false);
+  connection::ptr_t conn = connection::create_with_address(this, addr_str, std::move(address));
   if (!conn) {
     return EN_ATBUS_ERR_MALLOC;
   }
@@ -1505,32 +1494,18 @@ ATBUS_MACRO_API ATBUS_ERROR_TYPE node::get_peer_channel(bus_id_t tid, endpoint::
 }
 
 ATBUS_MACRO_API void node::set_topology_upstream(bus_id_t tid) {
-  // 上游节点已经设置了，那拓扑关系也一定是一样的
-  if (node_upstream_.node_ && node_upstream_.node_->get_id() == tid) {
-    return;
-  }
-
   // 当前节点是临时节点的话，不用处理拓扑关系
-  bus_id_t self_id = get_id();
+  const bus_id_t self_id = get_id();
   if (self_id == 0 || !topology_registry_) {
     return;
   }
 
-  // 初始化先复制一份，后面再更新
   topology_peer::ptr_t self_topology = topology_registry_->get_peer(self_id);
-
-  // 上游未变化则直接跳过
-  if (self_topology) {
-    if (tid == 0 && !self_topology->get_upstream()) {
-      return;
-    }
-    if (tid != 0 && self_topology->get_upstream() && self_topology->get_upstream()->get_bus_id() == tid) {
-      return;
-    }
-  }
-
-  // 不合法的上游关系则跳过
-  if (!topology_registry_->update_peer(self_id, tid, nullptr)) {
+  // DELETE 后下游可能仍持有本节点。即使上游 ID 不变，也要补回反向边或重新关联已回收的父节点。
+  const bool same_upstream =
+      self_topology && (self_topology->get_upstream() ? self_topology->get_upstream()->get_bus_id() : 0) == tid;
+  if (!topology_registry_->update_peer(self_id, tid, nullptr) || same_upstream ||
+      (node_upstream_.node_ && node_upstream_.node_->get_id() == tid)) {
     return;
   }
 
@@ -2031,10 +2006,14 @@ ATBUS_MACRO_API bool node::add_connection_timer(const connection::ptr_t &conn) {
 
   // 如果处于握手阶段，发送节点关系逻辑并加入握手连接池并加入超时判定池
   if (false == conn->is_connected()) {
-    bool added = event_timer_.connecting_list_by_ptr
-                     .insert_key_value(conn.get(), std::make_pair(event_timer_.tick + conf_.first_idle_timeout, conn))
-                     .second;
-    if (!added) {
+    // 只有持有连接强引用的定时器才能发布到通道索引。之后统一由 remove_connection_timer 摘除。
+    auto added = event_timer_.connecting_list_by_ptr.insert_key_value(
+        conn.get(), std::make_pair(event_timer_.tick + conf_.first_idle_timeout, conn));
+    if (!added.second) {
+      return false;
+    }
+    if (!added.first->second) {
+      event_timer_.connecting_list_by_ptr.erase(added.first);
       return false;
     }
     auto &channel = event_timer_.connecting_list_by_channel[conn->get_address().address];
@@ -2068,9 +2047,9 @@ ATBUS_MACRO_API bool node::remove_connection_timer(const connection *conn, bool 
   auto channel = by_channel.find(conn->get_address().address);
   if (channel != by_channel.end()) {
     auto &pending = channel->second;
-    if (!pending.others) {
+    if (!pending.others && pending.first == conn) {
       by_channel.erase(channel);
-    } else {
+    } else if (pending.others) {
       if (pending.first == conn) {
         auto next = pending.others->begin();
         pending.first = *next;
@@ -2186,14 +2165,19 @@ ATBUS_MACRO_API void node::on_receive_forward_response(const endpoint *ep, const
   }
 }
 
+bool node::is_upstream_connection(const connection &conn) const noexcept {
+  // 复用先发起的回环握手时，连接的原始地址可能与配置的通配地址不同。
+  return !node_upstream_.channel_address.empty() && conn.get_address().address == node_upstream_.channel_address;
+}
+
 ATBUS_MACRO_API ATBUS_ERROR_TYPE node::on_disconnect(const endpoint *ep, const connection *conn) {
   if (nullptr == conn) {
     return EN_ATBUS_ERR_PARAMS;
   }
 
   // 上游节点断线逻辑则重置状态
-  if (state_t::kConnectingUpstream == state_ && !conf_.upstream_address.empty() &&
-      (conf_.upstream_address == conn->get_address().address || conf_.upstream_address == conn->get_origin_address())) {
+  if (state_t::kConnectingUpstream == state_ && is_upstream_connection(*conn) &&
+      !has_pending_connection(conn->get_address().address)) {
     state_ = state_t::kLostUpstream;
 
     // set reconnect to upstream into retry interval

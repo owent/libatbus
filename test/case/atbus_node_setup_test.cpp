@@ -204,6 +204,40 @@ CASE_TEST(atbus_node_setup, reset_connection_after_loopback_redirect) {
   unit_test_setup_exit(&ev_loop);
 }
 
+CASE_TEST(atbus_node_setup, connect_reuses_pending_loopback_redirect) {
+  atbus::node::conf_t conf;
+  atbus::node::default_conf(&conf);
+  uv_loop_t loop;
+  uv_loop_init(&loop);
+  conf.ev_loop = &loop;
+  {
+    auto node = atbus::node::create();
+    node->init(0x12345678, &conf);
+    for (const char *addr : {"ipv4://0.0.0.0:16433", "ipv6://:::16433"}) {
+      auto pending = atbus::connection::create(node.get(), addr, false);
+      CASE_EXPECT_TRUE(pending != nullptr);
+      if (!pending) {
+        break;
+      }
+      CASE_EXPECT_EQ(std::string{addr}, pending->get_origin_address());
+      CASE_EXPECT_NE(pending->get_origin_address(), pending->get_address().address);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect(addr));
+      CASE_EXPECT_EQ(1u, node->get_connection_timer_size());
+
+      auto peer = atbus::endpoint::create(node.get(), 0x12345679, atbus::node::get_pid(), atbus::node::get_hostname());
+      const bool bound = peer && peer->add_connection(pending.get(), false);
+      CASE_EXPECT_TRUE(bound);
+      if (bound) {
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect(addr, peer.get()));
+        CASE_EXPECT_EQ(1u, node->get_connection_timer_size());
+      }
+      pending->reset();
+      CASE_EXPECT_EQ(0u, node->get_connection_timer_size());
+    }
+  }
+  unit_test_setup_exit(&loop);
+}
+
 // 复现: node::reset 清理未完成连接列表的循环曾依赖 connection::reset 自行摘除条目,
 // 一旦摘除失败(地址已被改写)且条目非空, while 循环永远无法推进并且 pending_connection_gc_list 无限增长
 CASE_TEST(atbus_node_setup, reset_node_with_pending_loopback_redirect_connection) {
@@ -222,9 +256,15 @@ CASE_TEST(atbus_node_setup, reset_node_with_pending_loopback_redirect_connection
     atbus::connection::ptr_t conn = atbus::connection::create(node.get(), "atcp://0.0.0.0:16433", false);
     CASE_EXPECT_TRUE(!!conn);
     conn->connect();
+    auto duplicate = atbus::connection::create(node.get(), "atcp://127.0.0.1:16433", false);
+    CASE_EXPECT_TRUE(duplicate != nullptr);
+    CASE_EXPECT_EQ(2u, node->get_connection_timer_size());
 
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->reset());
     CASE_EXPECT_EQ(0, node->get_connection_timer_size());
+    CASE_EXPECT_FALSE(node->has_pending_connection("atcp://127.0.0.1:16433"));
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->init(0x12345678, &conf));
+    CASE_EXPECT_FALSE(node->has_pending_connection("atcp://127.0.0.1:16433"));
   }
 
   unit_test_setup_exit(&ev_loop);
@@ -342,9 +382,54 @@ CASE_TEST(atbus_node_setup, create_connection_with_duplicated_address) {
   unit_test_setup_exit(&ev_loop);
 }
 
-// 复现: 上游配置为 0.0.0.0 通配地址时, 连接的归一化地址(atcp://127.0.0.1:PORT)与配置串不同,
-// 注册回包必须能通过原始地址匹配上游并刷新拓扑关系
-CASE_TEST(atbus_node_setup, upstream_topology_with_wildcard_upstream_address) {
+CASE_TEST(atbus_node_setup, same_upstream_registration_restores_downstream) {
+  atbus::node::conf_t conf;
+  atbus::node::default_conf(&conf);
+  uv_loop_t loop;
+  uv_loop_init(&loop);
+  conf.ev_loop = &loop;
+  for (bool connected : {false, true}) {
+    size_t changes = 0;
+    auto node = atbus::node::create();
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->init(4, &conf));
+    const auto &registry = node->get_topology_registry();
+    node->set_on_topology_update_upstream_handle([&](const atbus::node &, const atbus::topology_peer::ptr_t &,
+                                                     const atbus::topology_peer::ptr_t &,
+                                                     const atbus::topology_data::ptr_t &) { ++changes; });
+    node->set_topology_upstream(2);
+    CASE_EXPECT_TRUE(registry->update_peer(8, 4, nullptr));
+    auto parent = registry->get_peer(2);
+    auto self = registry->get_peer(4);
+    CASE_EXPECT_TRUE(parent && self);
+    if (!parent || !self) {
+      break;
+    }
+    if (connected) {
+      // 已有上游连接时保留父节点。另一种情况让无下游的被动父节点被回收。
+      CASE_EXPECT_TRUE(registry->update_peer(2, 0, nullptr));
+      auto ep = atbus::endpoint::create(node.get(), 2, atbus::node::get_pid(), atbus::node::get_hostname());
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->add_endpoint(ep));
+      CASE_EXPECT_TRUE(node->get_upstream_endpoint() == ep.get());
+    }
+    const auto *upstream = node->get_upstream_endpoint();
+    registry->remove_peer(4);
+    CASE_EXPECT_TRUE(registry->get_peer(4) == self);
+    CASE_EXPECT_FALSE(parent->contains_downstream(4));
+    CASE_EXPECT_EQ(connected, registry->get_peer(2) != nullptr);
+    node->set_topology_upstream(2);
+    auto restored = registry->get_peer(2);
+    CASE_EXPECT_TRUE(restored && restored->contains_downstream(4));
+    CASE_EXPECT_TRUE(self->get_upstream() == restored);
+    CASE_EXPECT_TRUE(self->contains_downstream(8));
+    node->set_topology_upstream(2);
+    CASE_EXPECT_EQ(1u, changes);
+    CASE_EXPECT_TRUE(node->get_upstream_endpoint() == upstream);
+  }
+  unit_test_setup_exit(&loop);
+}
+
+// 通配地址和回环地址共用通道，注册回包应匹配本次上游拨号使用的通道。
+static void check_wildcard_upstream(bool reuse_loopback) {
   atbus::node::conf_t conf;
   atbus::node::default_conf(&conf);
 
@@ -367,9 +452,15 @@ CASE_TEST(atbus_node_setup, upstream_topology_with_wildcard_upstream_address) {
 
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node1->listen("ipv4://127.0.0.1:16435"));
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node1->start());
+    if (reuse_loopback) {
+      // 上游自动拨号应接管已有的回环握手，保留原配置并识别其注册响应。
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node2->connect("atcp://127.0.0.1:16435"));
+    }
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node2->start());
+    CASE_EXPECT_EQ(1u, node2->get_connection_timer_size());
+    CASE_EXPECT_EQ(conf_upstream.upstream_address, node2->get_conf().upstream_address);
 
-    // 注册成功后 node2 必须通过原始地址匹配上游并建立上游拓扑
+    // 两种拨号顺序都应建立同一上游拓扑。
     UNITTEST_WAIT_UNTIL(
         conf.ev_loop,
         nullptr != node2->get_upstream_endpoint() && node2->get_upstream_endpoint()->get_id() == node1->get_id(), 8000,
@@ -378,9 +469,91 @@ CASE_TEST(atbus_node_setup, upstream_topology_with_wildcard_upstream_address) {
     if (nullptr != node2->get_upstream_endpoint()) {
       CASE_EXPECT_EQ(node1->get_id(), node2->get_upstream_endpoint()->get_id());
     }
+    CASE_EXPECT_TRUE(node2->get_state() == atbus::node::state_t::kRunning);
+    UNITTEST_WAIT_UNTIL(conf.ev_loop, node2->get_connection_timer_size() == 0, 8000, 0) {}
+    node2->proc(node2->get_timer_tick() + conf_upstream.first_idle_timeout + std::chrono::milliseconds(1));
+    CASE_EXPECT_EQ(0u, node2->get_connection_timer_size());
   }
 
   unit_test_setup_exit(&ev_loop);
+}
+
+CASE_TEST(atbus_node_setup, upstream_topology_with_wildcard_upstream_address) { check_wildcard_upstream(false); }
+
+CASE_TEST(atbus_node_setup, wildcard_upstream_adopts_loopback_handshake) { check_wildcard_upstream(true); }
+
+CASE_TEST(atbus_node_setup, upstream_channel_follows_dial_and_reset) {
+  atbus::node::conf_t conf;
+  atbus::node::default_conf(&conf);
+  uv_loop_t loop;
+  uv_loop_init(&loop);
+  conf.ev_loop = &loop;
+  {
+    auto server = atbus::node::create();
+    auto client = atbus::node::create();
+    const char *address = "atcp://127.0.0.1:16435";
+    CASE_EXPECT_EQ(0, server->init(1, &conf));
+    CASE_EXPECT_EQ(0, server->listen("ipv4://127.0.0.1:16435"));
+    CASE_EXPECT_EQ(0, server->start());
+    auto upstream = conf;
+    upstream.upstream_address = "ipv4://0.0.0.0:16435";
+    CASE_EXPECT_EQ(0, client->init(2, &upstream));
+    CASE_EXPECT_EQ(0, client->start());
+    UNITTEST_WAIT_UNTIL(&loop, client->is_endpoint_available(1) && client->get_connection_timer_size() == 0, 8000, 0) {}
+    CASE_EXPECT_TRUE(client->get_upstream_endpoint() != nullptr);
+
+    // 上游断开后，自动重连应接管同通道的在途握手，普通拨号不能改写其身份。
+    CASE_EXPECT_EQ(0, client->remove_endpoint(1));
+    auto pending = atbus::connection::create(client.get(), address, false);
+    auto other = atbus::connection::create(client.get(), "atcp://127.0.0.1:16436", false);
+    CASE_EXPECT_TRUE(pending && other);
+    if (pending && other) {
+      client->proc(client->get_timer_tick() + std::chrono::milliseconds(1));
+      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
+      CASE_EXPECT_EQ(0, client->connect(other->get_origin_address()));
+      CASE_EXPECT_EQ(2u, client->get_connection_timer_size());
+      other->reset();
+      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kConnectingUpstream);
+      pending->reset();
+      CASE_EXPECT_TRUE(client->get_state() == atbus::node::state_t::kLostUpstream);
+    }
+
+    // 同一对象重新初始化后，旧上游地址可以作为普通业务地址使用。
+    CASE_EXPECT_EQ(0, client->init(3, &conf));
+    CASE_EXPECT_EQ(0, client->start());
+    CASE_EXPECT_EQ(0, client->connect(address));
+    UNITTEST_WAIT_UNTIL(&loop, client->get_endpoint(1) != nullptr, 8000, 0) {}
+    CASE_EXPECT_TRUE(client->get_endpoint(1) != nullptr);
+    CASE_EXPECT_TRUE(client->get_upstream_endpoint() == nullptr);
+  }
+  unit_test_setup_exit(&loop);
+}
+
+CASE_TEST(atbus_node_setup, wildcard_upstream_waits_for_last_handshake) {
+  atbus::node::conf_t conf;
+  atbus::node::default_conf(&conf);
+  uv_loop_t loop;
+  uv_loop_init(&loop);
+  conf.ev_loop = &loop;
+  conf.upstream_address = "ipv6://:::16435";
+  {
+    auto node = atbus::node::create();
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->init(0x12356789, &conf));
+    auto first = atbus::connection::create(node.get(), conf.upstream_address, false);
+    auto later = atbus::connection::create(node.get(), "atcp://::1:16435", false);
+    CASE_EXPECT_TRUE(first && later);
+    if (first && later) {
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->start());
+      CASE_EXPECT_EQ(2u, node->get_connection_timer_size());
+      first->reset();
+      CASE_EXPECT_TRUE(node->get_state() == atbus::node::state_t::kConnectingUpstream);
+      CASE_EXPECT_EQ(1u, node->get_connection_timer_size());
+      later->reset();
+      CASE_EXPECT_TRUE(node->get_state() == atbus::node::state_t::kLostUpstream);
+      CASE_EXPECT_EQ(0u, node->get_connection_timer_size());
+    }
+  }
+  unit_test_setup_exit(&loop);
 }
 
 // 集群隔离: conf_t 的拷贝构造与赋值必须保留 gateway 列表, default_conf 必须清空它

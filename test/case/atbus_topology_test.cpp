@@ -4,7 +4,9 @@
 
 #include <atbus_topology.h>
 
+#include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "frame/test_macros.h"
 
@@ -256,7 +258,7 @@ CASE_TEST(atbus_topology, topology_registry_update_and_remove) {
 
   // Removing peer2 should:
   // - remove it from upstream's downstream list
-  // - clear upstream for peer3
+  // - retain peer3's upstream pointer
   // - NOT erase peer2 from registry because it still has downstream (peer3)
   registry->remove_peer(2);
   CASE_EXPECT_TRUE(registry->get_peer(2));
@@ -269,7 +271,7 @@ CASE_TEST(atbus_topology, topology_registry_update_and_remove) {
   CASE_EXPECT_TRUE(peer3->get_upstream());
   CASE_EXPECT_EQ(2, peer3->get_upstream()->get_bus_id());
 
-  // Removing peer10 should clear upstream of peers that were attached to it (none now).
+  // Peer 10 has no remaining downstream links and can now be removed.
   registry->remove_peer(10);
   CASE_EXPECT_FALSE(registry->get_peer(10));
 }

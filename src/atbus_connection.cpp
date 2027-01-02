@@ -20,6 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <string>
+#include <utility>
 
 #include "atbus_node.h"  // NOLINT: build/include_subdir
 #include "detail/buffer.h"
@@ -129,7 +131,9 @@ static void normalize_address_for_connect_channel(channel::channel_address_t &ad
   }
 }
 
-static channel::channel_address_t make_connection_address(gsl::string_view addr, bool listen_mode) {
+}  // namespace
+
+ATBUS_MACRO_API channel::channel_address_t connection::make_channel_address(gsl::string_view addr, bool listen_mode) {
   channel::channel_address_t address;
   channel::make_address(addr, address);
 
@@ -140,11 +144,10 @@ static channel::channel_address_t make_connection_address(gsl::string_view addr,
   }
   return address;
 }
-}  // namespace
 
 connection::connection(ctor_guard_t &guard)
     : state_(state_t::kDisconnected),
-      address_(make_connection_address(guard.addr, guard.listen_mode)),
+      address_(std::move(guard.address)),
       origin_address_(guard.addr),
 #if !defined(_WIN32)
       address_lock_(-1),
@@ -154,13 +157,17 @@ connection::connection(ctor_guard_t &guard)
       conn_data_{},
       conn_context_(connection_context::create(guard.crypto_algorithm, guard.shared_dh_context)),
       stat_{} {
-
   flags_.reset();
   memset(&conn_data_, 0, sizeof(conn_data_));
   memset(&stat_, 0, sizeof(stat_));
 }
 
 ATBUS_MACRO_API connection::ptr_t connection::create(node *owner, gsl::string_view addr, bool listen_mode) {
+  return create_with_address(owner, addr, make_channel_address(addr, listen_mode));
+}
+
+connection::ptr_t connection::create_with_address(node *owner, gsl::string_view addr,
+                                                  channel::channel_address_t &&address) {
   if (nullptr == owner || addr.empty()) {
     return {};
   }
@@ -168,7 +175,7 @@ ATBUS_MACRO_API connection::ptr_t connection::create(node *owner, gsl::string_vi
   ctor_guard_t guard;
   guard.owner = owner;
   guard.addr = addr;
-  guard.listen_mode = listen_mode;
+  guard.address = std::move(address);
   guard.crypto_algorithm = owner->get_crypto_key_exchange_type();
   guard.shared_dh_context = owner->get_crypto_key_exchange_context();
 

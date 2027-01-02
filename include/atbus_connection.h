@@ -18,13 +18,15 @@
 #include <bitset>
 #include <chrono>
 #include <ctime>
+#include <functional>
+#include <string>
 #include <utility>
 
 #include "detail/libatbus_channel_export.h"
 #include "detail/libatbus_config.h"
 #include "detail/libatbus_error.h"
 
-#include "atbus_connection_context.h"
+#include "./atbus_connection_context.h"
 
 // clang-format off
 #if defined(__clang__)
@@ -95,15 +97,21 @@ class connection final : public atfw::util::design_pattern::noncopyable {
   struct ctor_guard_t {
     node *owner = nullptr;
     gsl::string_view addr;
-    bool listen_mode = false;
+    channel::channel_address_t address;
     protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE crypto_algorithm = {};
     ::atfw::util::crypto::dh::shared_context::ptr_t shared_dh_context;
   };
+
+  friend class node;
+  static ptr_t create_with_address(node *owner, gsl::string_view addr, channel::channel_address_t &&address);
 
  public:
   connection(ctor_guard_t &guard);
 
   static ATBUS_MACRO_API ptr_t create(node *owner, gsl::string_view addr, bool listen_mode);
+
+  // 与 get_address() 使用同一套规则。主动连接按转换后的通道地址去重，监听保留通配地址。
+  static ATBUS_MACRO_API channel::channel_address_t make_channel_address(gsl::string_view addr, bool listen_mode);
 
   ATBUS_MACRO_API ~connection();
 

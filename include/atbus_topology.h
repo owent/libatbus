@@ -7,6 +7,7 @@
 #include <memory/rc_ptr.h>
 #include <nostd/function_ref.h>
 
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -217,17 +218,19 @@ class topology_registry {
   /**
    * @brief Remove a peer and fix relationships.
    *
-   * If the peer has an upstream, it will be removed from the upstream's downstream set.
-   * For each downstream peer whose upstream is this peer, its upstream will be cleared.
+   * The upstream stops listing this peer as a downstream. A peer with children stays
+   * in the registry as a placeholder. Its upstream pointer and its children's upstream
+   * pointers are retained. Passive ancestors with no downstream links are removed recursively.
    */
   ATBUS_MACRO_API void remove_peer(bus_id_t target_bus_id) noexcept;
 
   /**
    * @brief Create or update a peer.
    *
-   * - If @p target_bus_id is 0, this call is ignored.
+   * - If @p target_bus_id is 0 or equals @p upstream_bus_id, the update fails.
    * - If @p upstream_bus_id is 0, the peer becomes a root (no upstream).
-   * - If peer exists and upstream changed, downstream links will be updated accordingly.
+   * - Changing the upstream moves the downstream link to the new parent.
+   * - Repeating the same upstream restores a missing downstream link after remove_peer().
    *
    * @return true on success, false on failure (e.g. invalid target_bus_id or there will be a circle).
    */
