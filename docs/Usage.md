@@ -25,10 +25,12 @@ XXTEA 报文使用 `atframe_utils::crypto::cipher` 的 8 字节块约束。序�
 
 ## 查询通道上的待完成连接
 
-在关闭回调中，可用 `node::may_have_pending_connection(conn->get_address().address)` 判断同一通道是否可能还有连接在握手。
+在关闭或失效回调中，可用 `node::has_pending_connection(conn->get_address().address)` 查询同一通道是否仍有连接在建连或握手。
 传入总线归一化后的地址，例如拨号地址 `ipv4://0.0.0.0:16433` 对应 `atcp://127.0.0.1:16433`。
-返回 `false` 表示该通道没有待完成的连接。同一地址存在多个连接时，地址索引可能无法覆盖所有连接，
-这时查询会保守地返回 `true`，避免旧连接的关闭回调误清理新握手。
+同址的多个握手独立登记，最后一个握手移除后查询才返回 `false`。其他地址的并发握手不影响结果。
+
+普通 `node::connect(addr)` 复用同址的在途握手。`node::connect(addr, ep)` 只复用已绑定到指定端点的握手。
+移除任一连接后，其余同址握手仍参与去重。
 
 ## 协议版本 6
 

@@ -191,14 +191,14 @@ CASE_TEST(atbus_node_setup, reset_connection_after_loopback_redirect) {
     atbus::connection::ptr_t conn = atbus::connection::create(node.get(), "atcp://0.0.0.0:16433", false);
     CASE_EXPECT_TRUE(!!conn);
     CASE_EXPECT_EQ(1, node->get_connection_timer_size());
-    CASE_EXPECT_TRUE(node->may_have_pending_connection("atcp://127.0.0.1:16433"));
-    CASE_EXPECT_FALSE(node->may_have_pending_connection("atcp://127.0.0.1:16434"));
+    CASE_EXPECT_TRUE(node->has_pending_connection("atcp://127.0.0.1:16433"));
+    CASE_EXPECT_FALSE(node->has_pending_connection("atcp://127.0.0.1:16434"));
 
     conn->connect();
     // 连接发起后, reset 必须把连接从未完成连接列表中移除
     conn->reset();
     CASE_EXPECT_EQ(0, node->get_connection_timer_size());
-    CASE_EXPECT_FALSE(node->may_have_pending_connection("atcp://127.0.0.1:16433"));
+    CASE_EXPECT_FALSE(node->has_pending_connection("atcp://127.0.0.1:16433"));
   }
 
   unit_test_setup_exit(&ev_loop);
@@ -296,29 +296,47 @@ CASE_TEST(atbus_node_setup, create_connection_with_duplicated_address) {
       return;
     }
 
+    const auto &address = conn2->get_address().address;
+    CASE_EXPECT_FALSE(node->has_pending_connection("ipv4://127.0.0.1:16435"));
+    CASE_EXPECT_FALSE(node->add_connection_timer(conn2));
     // 已有同地址未完成连接时, node::connect 去重, 不再发起新连接
     CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect("ipv4://127.0.0.1:16434"));
     CASE_EXPECT_EQ(2, node->get_connection_timer_size());
 
+    auto peer = atbus::endpoint::create(node.get(), 0x12345679, atbus::node::get_pid(), atbus::node::get_hostname());
+    const bool bound = peer && peer->add_connection(conn2.get(), false);
+    CASE_EXPECT_TRUE(bound);
+    if (bound) {
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect(address, peer.get()));
+      CASE_EXPECT_EQ(2, node->get_connection_timer_size());
+    }
+
     // 两个连接必须能互不影响地移除
     conn1->reset();
     CASE_EXPECT_EQ(1, node->get_connection_timer_size());
-    const auto &address = conn2->get_address().address;
-    CASE_EXPECT_TRUE(node->may_have_pending_connection(address));
-    CASE_EXPECT_FALSE(node->may_have_pending_connection("ipv4://127.0.0.1:16435"));
+    CASE_EXPECT_TRUE(node->has_pending_connection(address));
+    CASE_EXPECT_FALSE(node->has_pending_connection("ipv4://127.0.0.1:16435"));
 
-    // 先移除覆盖地址索引的新连接时，旧连接仍在握手，不能把索引缺失当成握手结束。
+    // 后加入的连接先退出，仍须按原连接的绑定去重。重复移除不能误删同址的其他握手。
+    auto middle = atbus::connection::create(node.get(), address, false);
     auto newer = atbus::connection::create(node.get(), address, false);
-    CASE_EXPECT_TRUE(!!newer);
-    if (newer) {
+    CASE_EXPECT_TRUE(middle && newer);
+    if (bound && middle && newer) {
+      middle->reset();
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect(address, peer.get()));
+      CASE_EXPECT_EQ(2, node->get_connection_timer_size());
       newer->reset();
+      CASE_EXPECT_FALSE(node->remove_connection_timer(newer.get(), false));
       CASE_EXPECT_EQ(1, node->get_connection_timer_size());
-      CASE_EXPECT_TRUE(node->may_have_pending_connection(address));
+      CASE_EXPECT_TRUE(node->has_pending_connection(address));
+      CASE_EXPECT_FALSE(node->has_pending_connection("ipv4://127.0.0.1:16435"));
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_SUCCESS, node->connect(address));
+      CASE_EXPECT_EQ(1, node->get_connection_timer_size());
     }
 
     conn2->reset();
     CASE_EXPECT_EQ(0, node->get_connection_timer_size());
-    CASE_EXPECT_FALSE(node->may_have_pending_connection(address));
+    CASE_EXPECT_FALSE(node->has_pending_connection(address));
   }
 
   unit_test_setup_exit(&ev_loop);

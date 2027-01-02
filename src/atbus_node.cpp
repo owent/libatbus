@@ -1111,11 +1111,8 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str) {
   }
 
   // if there is already connection of this addr not completed, just return success
-  auto iter = event_timer_.connecting_list_by_channel.find(std::string{addr_str});
-  if (iter != event_timer_.connecting_list_by_channel.end()) {
-    if (iter->second && !iter->second->is_connected()) {
-      return EN_ATBUS_ERR_SUCCESS;
-    }
+  if (has_pending_connection(std::string{addr_str})) {
+    return EN_ATBUS_ERR_SUCCESS;
   }
 
   connection::ptr_t conn = connection::create(this, addr_str, false);
@@ -1152,10 +1149,13 @@ ATBUS_MACRO_API int node::connect(gsl::string_view addr_str, endpoint *ep) {
     return EN_ATBUS_ERR_PARAMS;
   }
 
-  // if there is already connection of this addr not completed, just return success
+  // 同址可能有多个握手。只有已经绑定到目标端点的握手才能复用。
   auto iter = event_timer_.connecting_list_by_channel.find(std::string{addr_str});
   if (iter != event_timer_.connecting_list_by_channel.end()) {
-    if (iter->second && !iter->second->is_connected() && iter->second->get_binding() == ep) {
+    const auto &channel = iter->second;
+    auto bound = [ep](const connection *pending) { return pending->get_binding() == ep; };
+    if (bound(channel.first) ||
+        (channel.others && std::any_of(channel.others->begin(), channel.others->end(), bound))) {
       return EN_ATBUS_ERR_SUCCESS;
     }
   }
@@ -2037,7 +2037,15 @@ ATBUS_MACRO_API bool node::add_connection_timer(const connection::ptr_t &conn) {
     if (!added) {
       return false;
     }
-    event_timer_.connecting_list_by_channel[conn->get_address().address] = conn;
+    auto &channel = event_timer_.connecting_list_by_channel[conn->get_address().address];
+    if (channel.first == nullptr) {
+      channel.first = conn.get();
+    } else {
+      if (!channel.others) {
+        channel.others = std::make_unique<std::unordered_set<const connection *>>();
+      }
+      channel.others->insert(conn.get());
+    }
   }
 
   return true;
@@ -2048,32 +2056,32 @@ ATBUS_MACRO_API bool node::remove_connection_timer(const connection *conn, bool 
     return false;
   }
 
-  connection::ptr_t conn_with_lifetime;
-  do {
-    auto iter_ptr = event_timer_.connecting_list_by_ptr.find(conn, false);
-    if (iter_ptr == event_timer_.connecting_list_by_ptr.end()) {
-      break;
-    }
-    if (!iter_ptr->second) {
-      event_timer_.connecting_list_by_ptr.erase(iter_ptr);
-      break;
-    }
-
-    conn_with_lifetime = std::move(iter_ptr->second->second);
-    event_timer_.connecting_list_by_ptr.erase(iter_ptr);
-  } while (false);
-
-  {
-    auto iter_channel = event_timer_.connecting_list_by_channel.find(conn->get_address().address);
-    if (iter_channel != event_timer_.connecting_list_by_channel.end() && iter_channel->second.get() == conn) {
-      conn_with_lifetime = std::move(iter_channel->second);
-      event_timer_.connecting_list_by_channel.erase(iter_channel);
-    }
+  auto iter = event_timer_.connecting_list_by_ptr.find(conn, false);
+  if (iter == event_timer_.connecting_list_by_ptr.end()) {
+    return false;
   }
 
-  // connection::reset 可能重入回调进来，此时已删除则直接直接返回即可
-  if (!conn_with_lifetime) {
-    return false;
+  // reset 和失效回调可重入，先从两个索引摘除当前握手，保留同址的其他连接。
+  auto conn_with_lifetime = std::move(iter->second->second);
+  event_timer_.connecting_list_by_ptr.erase(iter);
+  auto &by_channel = event_timer_.connecting_list_by_channel;
+  auto channel = by_channel.find(conn->get_address().address);
+  if (channel != by_channel.end()) {
+    auto &pending = channel->second;
+    if (!pending.others) {
+      by_channel.erase(channel);
+    } else {
+      if (pending.first == conn) {
+        auto next = pending.others->begin();
+        pending.first = *next;
+        pending.others->erase(next);
+      } else {
+        pending.others->erase(conn);
+      }
+      if (pending.others->empty()) {
+        pending.others.reset();
+      }
+    }
   }
 
   if (reset) {
@@ -2094,11 +2102,9 @@ ATBUS_MACRO_API bool node::remove_connection_timer(const connection *conn, bool 
 
 ATBUS_MACRO_API size_t node::get_connection_timer_size() const { return event_timer_.connecting_list_by_ptr.size(); }
 
-ATBUS_MACRO_API bool node::may_have_pending_connection(const std::string &channel_address) const {
+ATBUS_MACRO_API bool node::has_pending_connection(const std::string &channel_address) const {
   const auto &by_channel = event_timer_.connecting_list_by_channel;
-  // 同地址的连接会覆盖索引。两份索引数量不一致时，查不到地址也不能排除仍有连接在握手。
-  return event_timer_.connecting_list_by_ptr.size() != by_channel.size() ||
-         by_channel.find(channel_address) != by_channel.end();
+  return by_channel.find(channel_address) != by_channel.end();
 }
 
 ATBUS_MACRO_API std::chrono::system_clock::time_point node::get_timer_tick() const { return event_timer_.tick; }

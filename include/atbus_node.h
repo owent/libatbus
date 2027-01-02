@@ -701,8 +701,8 @@ class node final : public atfw::util::design_pattern::noncopyable {
 
   ATBUS_MACRO_API size_t get_connection_timer_size() const;
 
-  // 传入 connection::get_address().address。返回 false 时可确认该通道没有未完成的连接。
-  ATBUS_MACRO_API bool may_have_pending_connection(const std::string &channel_address) const;
+  // 传入 connection::get_address().address，查询该通道是否仍有连接在建连或握手。
+  ATBUS_MACRO_API bool has_pending_connection(const std::string &channel_address) const;
 
   ATBUS_MACRO_API std::chrono::system_clock::time_point get_timer_tick() const;
 
@@ -927,8 +927,12 @@ class node final : public atfw::util::design_pattern::noncopyable {
     // 上游节点操作重试间隔（激活后每次失败翻倍，上限 conf_t::max_retry_interval，激活成功后重置）
     std::chrono::microseconds upstream_op_retry_interval;
     timer_desc_ls<const endpoint *, ::atfw::util::memory::weak_rc_ptr<endpoint>>::type ping_list;  // 定时ping
-    // 未完成连接（正在网络连接或握手）
-    std::unordered_map<std::string, connection::ptr_t> connecting_list_by_channel;      // 按地址去重索引
+    // 连接由超时池持有。常见的单连接直接存指针，同址并发时才分配第二层哈希表。
+    struct pending_channel_t {
+      const connection *first = nullptr;
+      std::unique_ptr<std::unordered_set<const connection *>> others;
+    };
+    std::unordered_map<std::string, pending_channel_t> connecting_list_by_channel;
     timer_desc_ls<const connection *, connection::ptr_t>::type connecting_list_by_ptr;  // 超时判定池
     // 待检测GC的endpoint列表
     std::list<endpoint::ptr_t> pending_endpoint_gc_list;
