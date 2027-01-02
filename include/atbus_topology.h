@@ -229,7 +229,7 @@ class topology_registry {
    *
    * - If @p target_bus_id is 0 or equals @p upstream_bus_id, the update fails.
    * - If @p upstream_bus_id is 0, the peer becomes a root (no upstream).
-   * - Changing the upstream moves the downstream link to the new parent.
+   * - Changing the upstream moves the downstream link and releases unused passive ancestors.
    * - Repeating the same upstream restores a missing downstream link after remove_peer().
    *
    * @return true on success, false on failure (e.g. invalid target_bus_id or there will be a circle).
@@ -271,6 +271,7 @@ class topology_registry {
 
  private:
   topology_peer::ptr_t mutable_peer(bus_id_t target_bus_id);
+  void detach_from_upstream(const topology_peer &peer) noexcept;
 
  private:
   std::unordered_map<bus_id_t, topology_peer::ptr_t> data_;

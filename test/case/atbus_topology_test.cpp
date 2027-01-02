@@ -354,6 +354,39 @@ CASE_TEST(atbus_topology, topology_registry_passive_upstream_auto_removed_when_o
   CASE_EXPECT_FALSE(registry->get_peer(1));
 }
 
+CASE_TEST(atbus_topology, reparent_releases_only_unused_placeholders) {
+  auto registry = atbus::topology_registry::create();
+  CASE_EXPECT_TRUE(registry != nullptr);
+  if (registry == nullptr) {
+    return;
+  }
+
+  CASE_EXPECT_TRUE(registry->update_peer(2, 1, nullptr));
+  CASE_EXPECT_TRUE(registry->update_peer(4, 2, nullptr));
+  CASE_EXPECT_TRUE(registry->update_peer(6, 2, nullptr));
+  registry->remove_peer(2);
+  CASE_EXPECT_TRUE(registry->get_peer(1) == nullptr);
+  CASE_EXPECT_TRUE(registry->update_peer(4, 5, nullptr));
+  auto old_parent = registry->get_peer(2);
+  CASE_EXPECT_TRUE(old_parent != nullptr && old_parent->contains_downstream(6));
+
+  // The deleted parent still points to the old 1. Reuse that ID for the last child's new parent.
+  CASE_EXPECT_TRUE(registry->update_peer(6, 1, nullptr));
+  CASE_EXPECT_TRUE(registry->get_peer(2) == nullptr);
+  auto new_parent = registry->get_peer(1);
+  CASE_EXPECT_TRUE(new_parent != nullptr && new_parent->contains_downstream(6));
+  CASE_EXPECT_TRUE(registry->update_peer(6, 0, nullptr));
+  CASE_EXPECT_TRUE(registry->get_peer(1) == nullptr);
+
+  // An explicit PUT before the last child moves keeps the parent registered.
+  CASE_EXPECT_TRUE(registry->update_peer(5, 0, nullptr));
+  registry->remove_peer(5);
+  CASE_EXPECT_TRUE(registry->update_peer(5, 0, nullptr));
+  CASE_EXPECT_TRUE(registry->update_peer(4, 0, nullptr));
+  auto restored = registry->get_peer(5);
+  CASE_EXPECT_TRUE(restored != nullptr && !restored->contains_downstream(4));
+}
+
 CASE_TEST(atbus_topology, topology_registry_passive_to_proactive_prevents_auto_remove) {
   atbus::topology_registry::ptr_t registry = atbus::topology_registry::create();
   CASE_EXPECT_TRUE(registry);

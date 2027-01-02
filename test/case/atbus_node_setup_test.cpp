@@ -492,24 +492,26 @@ CASE_TEST(atbus_node_setup, upstream_channel_follows_dial_and_reset) {
     auto server = atbus::node::create();
     auto client = atbus::node::create();
     do {
-      // 监听端口在运行时选取，不与其他用例或并行运行的测试进程共用固定端口
+      CASE_EXPECT_EQ(0, server->init(1, &conf));
+
+      // 监听端口在运行时选取，不与其他用例或并行运行的测试进程共用固定端口。
+      // 探测结束端口即被释放，因此放在 init 之后并紧挨着 listen，缩小被其他进程抢占的窗口
       const int port = unit_test_pick_free_loopback_port();
       CASE_EXPECT_NE(0, port);
       if (0 == port) {
         CASE_MSG_ERROR() << "no free loopback port could be picked, skip the rest of this case" << std::endl;
         break;
       }
-      const std::string address = "atcp://127.0.0.1:" + std::to_string(port);
-      auto upstream = conf;
-      upstream.upstream_address = "ipv4://0.0.0.0:" + std::to_string(port);
-
-      CASE_EXPECT_EQ(0, server->init(1, &conf));
       const int listen_ret = server->listen("ipv4://127.0.0.1:" + std::to_string(port));
       CASE_EXPECT_EQ(0, listen_ret);
       // 端口选取到 listen 之间仍可能被其他进程占用，这属于环境前置条件不满足，不再继续依赖监听的流程
       if (0 != listen_ret) {
         break;
       }
+      const std::string address = "atcp://127.0.0.1:" + std::to_string(port);
+      auto upstream = conf;
+      upstream.upstream_address = "ipv4://0.0.0.0:" + std::to_string(port);
+
       CASE_EXPECT_EQ(0, server->start());
       CASE_EXPECT_EQ(0, client->init(2, &upstream));
       CASE_EXPECT_EQ(0, client->start());

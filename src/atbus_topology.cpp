@@ -1,7 +1,8 @@
 // Copyright 2026 atframework
 
-#include "atbus_topology.h"
+#include <atbus_topology.h>
 
+#include <unordered_set>
 #include <utility>
 
 ATBUS_MACRO_NAMESPACE_BEGIN
@@ -226,14 +227,18 @@ ATBUS_MACRO_API void topology_registry::remove_peer(bus_id_t target_bus_id) noex
     data_.erase(iter);
   }
 
-  // remove from upstream
-  if (peer->upstream_) {
-    peer->upstream_->remove_downstream(target_bus_id, peer.get());
+  detach_from_upstream(*peer);
+}
 
-    // 如果上游是被动添加的，且没有下游了，则递归删除
-    if (!peer->upstream_->get_proactively_added() && peer->upstream_->downstream_.empty()) {
-      remove_peer(peer->upstream_->get_bus_id());
-    }
+void topology_registry::detach_from_upstream(const topology_peer &peer) noexcept {
+  const auto &parent = peer.get_upstream();
+  if (parent == nullptr) {
+    return;
+  }
+  parent->remove_downstream(peer.get_bus_id(), &peer);
+  // 删除和改挂都可能移走最后一个下游。旧父指针可能早于同 ID 的新注册，不能按 ID 误删新对象。
+  if (!parent->get_proactively_added() && parent->downstream_.empty() && get_peer(parent->get_bus_id()) == parent) {
+    remove_peer(parent->get_bus_id());
   }
 }
 
@@ -277,10 +282,7 @@ ATBUS_MACRO_API bool topology_registry::update_peer(bus_id_t target_bus_id, bus_
       cur = cur->get_upstream();
     }
 
-    // 解除旧的上游关系
-    if (peer->get_upstream()) {
-      peer->get_upstream()->remove_downstream(target_bus_id, peer.get());
-    }
+    detach_from_upstream(*peer);
     peer->update_upstream(upstream);
 
     if (upstream) {
